@@ -195,6 +195,7 @@ function render() {
 
   const off = $('offline');
   if (st.esp32 && !st.esp32.online) { off.textContent = 'ESP32 とつながっていません（電源と LAN・Wi-Fi を確認してください）'; off.style.display = 'block'; }
+  else if (st.esp32 && st.esp32.camera === 0) { off.textContent = 'カメラが動いていません（カメラのケーブルを確認してください）'; off.style.display = 'block'; }
   else off.style.display = 'none';
 
   $('today').textContent = fmtMin(st.today_play_s);
