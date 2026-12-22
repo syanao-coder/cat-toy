@@ -129,6 +129,8 @@ def _print_status(st: dict | None) -> None:
     print(f"  ファームウェア {st.get('fw')}（{st.get('built')}・{st.get('partition')}）")
     link = "有線 LAN" if st.get("link") == "eth" else f"Wi-Fi {st.get('ssid')}  電波 {st.get('rssi')} dBm"
     print(f"  {link}  IP {st.get('ip')}  MAC {st.get('mac', '?')}  起動から {st.get('uptime_s')} 秒")
+    if st.get("camera", 1) == 0:
+        print("  カメラが動いていません（カメラのケーブルを確認してください）")
 
 
 def _cmd_esp32_status(cfg: Config, args: argparse.Namespace) -> None:

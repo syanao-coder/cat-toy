@@ -136,7 +136,10 @@ def test_status_shows_wired_or_wifi(capsys):
     out = capsys.readouterr().out
     assert "有線 LAN" in out and "dBm" not in out
     cli._print_status({**base, "link": "wifi", "rssi": -55, "ssid": "home"})  # 0.2.x は link が無いが同じ表示
-    assert "Wi-Fi home  電波 -55 dBm" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Wi-Fi home  電波 -55 dBm" in out and "カメラ" not in out  # 0.3.x までは camera も無い
+    cli._print_status({**base, "link": "eth", "rssi": 0, "ssid": "", "camera": 0})
+    assert "カメラが動いていません" in capsys.readouterr().out
 
 
 def test_cli_esp32_update(fake_esp32, tmp_path, monkeypatch, capsys):

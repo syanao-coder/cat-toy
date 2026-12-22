@@ -170,6 +170,7 @@ class _Shared:
         self.fps = 0.0
         self.vision = "off"
         self.esp32: dict | None = None
+        self.camera_down = False  # ESP32 とは通信できるが、カメラが動いていない
         self.error: BaseException | None = None
 
 
@@ -441,6 +442,17 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
         # ---------------------------------------------------------------- 映像
 
+        link = getattr(pantilt, "link", None)
+
+        def poll_esp32() -> dict | None:
+            """ESP32 の状態を取得して覚える。"""
+            st = link.status() if link is not None else None
+            with shared.lock:
+                shared.esp32 = {"online": st is not None, **(st or {})}
+                if st is not None:  # つながらない間（再起動中など）は、前に分かったことを保つ
+                    shared.camera_down = st.get("camera", 1) == 0  # 0.3.x までは camera の項目がない
+            return st
+
         def vision_mode(now: float, p: PlaySetup | None) -> str:
             if p is None or not store.enabled or not active_now() or p.behavior.mode is Mode.COOLDOWN:
                 return "off"
@@ -461,6 +473,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     p = play
                     mode = vision_mode(started, p)
                     viewing = preview is not None and preview.has_viewers()
+                    if shared.camera_down:  # 映像は来ない。操作画面（ファームウェアの書き換えなど）は動かし続ける
+                        mode, viewing = "off", False
                     with shared.lock:
                         shared.vision = mode
                     if mode == "off" and not viewing:
@@ -468,7 +482,13 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         stop.wait(0.5)
                         continue
                     camera.set_streaming(mode == "active" or viewing)
-                    frame, arrived = camera.read_with_time()
+                    try:
+                        frame, arrived = camera.read_with_time()
+                    except (OSError, RuntimeError):
+                        if link is None or poll_esp32() is None or not shared.camera_down:
+                            raise
+                        log.warning("ESP32 のカメラが動いていません。カメラのケーブルを確認してください")
+                        continue
                     if maint.mode == "calibrating":
                         continue
                     dets: list[Detection] = detector.detect(frame) if mode != "off" else []
@@ -497,16 +517,13 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
         threads.append(threading.Thread(target=vision_loop, name="vision", daemon=True))
 
-        link = getattr(pantilt, "link", None)
         if link is not None:
 
             def esp32_poll_loop() -> None:
                 """ESP32 の状態を 1 秒ごとに取得する。本体のボタンが押されたら ON/OFF を切り替える。"""
                 last_button: int | None = None
                 while not stop.wait(1.0):
-                    st = link.status()
-                    with shared.lock:
-                        shared.esp32 = {"online": st is not None, **(st or {})}
+                    st = poll_esp32()
                     if st is None:
                         continue
                     button = int(st.get("button", 0))
