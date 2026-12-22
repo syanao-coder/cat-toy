@@ -13,6 +13,7 @@
 //   ArduinoOTA         Arduino IDE の「ネットワークポート」から直接書き込むこともできる
 //   新しいファームウェアが起動に失敗したら（1 分以内にネットワークにつながらない・3 回起動しても確定できない）、自動で前の版に戻る。
 //   Wi-Fi に 3 分つながらなければ、設定用のアクセスポイント「cattoy-setup」を出す。
+//   カメラが動かなくても（ケーブルのゆるみなど）ネットワークにはつなぐ。状態の確認と書き換えができ、10 分ごとに再起動して試し直す。
 //
 // 有線 LAN: W5500 を挿してあり、LAN ケーブルで IP アドレスがもらえたら有線を使い、Wi-Fi は切る（電力を抑える）。
 //           W5500 がない・ケーブルが抜けている・IP がもらえないときは、今までどおり Wi-Fi を使う。
@@ -37,7 +38,7 @@
 #include "esp_partition.h"
 #include "secrets.h"  // secrets.example.h をコピーして作る（Wi-Fi の SSID・パスワードなど）
 
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.4.0"
 
 // NAS が書き込む前に「このリポジトリのファームウェアか」「版とビルド日時」を確かめるための目印。消さないこと。
 // （目印のないファームウェアには遠隔更新や自動の巻き戻しが入っておらず、書き込むと設置したまま戻せなくなるため）
@@ -100,6 +101,8 @@ extern "C" const char CATTOY_FW_TAG[] = "CATTOY_FW|" FW_VERSION "|" __DATE__ " "
 #define WIFI_TIMEOUT_NEW_FW_MS (60UL * 1000)       // 書き換え直後の初回起動でこれだけつながらなければ前の版に戻す
 #define SETUP_AP_SSID "cattoy-setup"
 #define SETUP_AP_TIMEOUT_MS (10UL * 60 * 1000)     // 設定されなければ再起動して、もう一度つなぎに行く
+#define CAMERA_TRIES 3                             // 起動のとき、カメラの初期化を試す回数
+#define CAMERA_RETRY_MS (10UL * 60 * 1000)         // カメラなしで動いているとき、再起動して試し直すまでの時間
 
 #ifndef CATTOY_KEY
 #define CATTOY_KEY ""
@@ -128,6 +131,7 @@ static bool setupMode = false;               // 設定用アクセスポイン�
 static bool newFirmware = false;             // 書き換え直後の試運転中（Wi-Fi につながるまで仮の状態）
 static bool idfPendingVerify = false;        // ブートローダーの自動ロールバックが有効な環境での「確認待ち」状態
 static bool wired = false;                   // 有線 LAN（W5500）でつながっている
+static bool cameraOk = false;                // 起動のとき、カメラの初期化ができた
 static Preferences prefs;
 static String wifiSsid, wifiPass;
 
@@ -201,7 +205,18 @@ static void pollUdp() {
 }
 
 // ---------------------------------------------------------------- HTTP
+static esp_err_t reply(httpd_req_t *req, const char *status, const char *text) {
+  httpd_resp_set_status(req, status);
+  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+  return httpd_resp_sendstr(req, text);
+}
+
+static esp_err_t replyNoCamera(httpd_req_t *req) {
+  return reply(req, "503 Service Unavailable", "カメラが動いていません。カメラのケーブルを確認してください");
+}
+
 static esp_err_t captureHandler(httpd_req_t *req) {
+  if (!cameraOk) return replyNoCamera(req);
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) {
     httpd_resp_send_500(req);
@@ -221,10 +236,10 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            "{\"fw\":\"%s\",\"built\":\"%s %s\",\"partition\":\"%s\",\"uptime_s\":%lu,\"link\":\"%s\",\"rssi\":%d,"
            "\"ssid\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"laser\":%d,\"servo\":%d,\"pan_us\":%d,\"tilt_us\":%d,"
            "\"cmd_age_ms\":%lu,\"cmd_count\":%lu,\"button\":%lu,\"stream_clients\":%d,\"updating\":%d,\"trial\":%d,"
-           "\"free_heap\":%u,\"free_psram\":%u}",
+           "\"camera\":%d,\"free_heap\":%u,\"free_psram\":%u}",
            FW_VERSION, __DATE__, __TIME__, running ? running->label : "?", millis() / 1000, wired ? "eth" : "wifi",
            wired ? 0 : WiFi.RSSI(), wired ? "" : wifiSsid.c_str(), netIp().toString().c_str(), netMac().c_str(), laserOn ? 1 : 0, servoOn ? 1 : 0, panUs, tiltUs,
-           millis() - lastCmdMs, cmdCount, buttonCount, streamClients, updating ? 1 : 0, newFirmware ? 1 : 0,
+           millis() - lastCmdMs, cmdCount, buttonCount, streamClients, updating ? 1 : 0, newFirmware ? 1 : 0, cameraOk ? 1 : 0,
            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -232,6 +247,7 @@ static esp_err_t statusHandler(httpd_req_t *req) {
 }
 
 static esp_err_t streamHandler(httpd_req_t *req) {
+  if (!cameraOk) return replyNoCamera(req);
   httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   streamClients++;
@@ -265,12 +281,6 @@ static bool authorized(httpd_req_t *req) {
   return strcmp(key, CATTOY_KEY) == 0;
 }
 
-static esp_err_t reply(httpd_req_t *req, const char *status, const char *text) {
-  httpd_resp_set_status(req, status);
-  httpd_resp_set_type(req, "text/plain; charset=utf-8");
-  return httpd_resp_sendstr(req, text);
-}
-
 // 書き換えたら「試運転」の印を付ける。新しい版は起動のたびに数え、ネットワークにつながったら印を消す。
 // 3 回起動しても確定できない・1 分以内にネットワークにつながらない場合は、前の版に戻す。
 // （ブートローダーの自動ロールバックが無効な Arduino 環境でも戻せるよう、自前でも行う）
@@ -279,6 +289,7 @@ static void armTrial() {
   prefs.putString("prev", running ? running->label : "");
   prefs.putUChar("trial", 1);
   prefs.putUChar("boots", 0);
+  prefs.putUChar("camera", cameraOk ? 1 : 0);  // 新しい版でカメラが動かないとき、版のせいかどうかを見分ける
 }
 
 static void revertToPrevious(const char *reason) {
@@ -599,10 +610,18 @@ void setup() {
   ledcWrite(TILT_PIN, 0);
 
   if (!psramFound()) Serial.println("警告: PSRAM が見つかりません（ボード設定の PSRAM を OPI PSRAM にしてください）");
-  if (!startCamera()) {
+  for (int i = 0; i < CAMERA_TRIES && !cameraOk; i++) {
+    if (i) delay(1000);
+    cameraOk = startCamera();
+  }
+  if (!cameraOk) {
     setLed(30, 0, 0);
-    delay(5000);
-    ESP.restart();
+    // 書き換える前は動いていたのなら、新しい版のせい。確定せずに再起動する（3 回続いたら前の版に戻る）
+    if (newFirmware && prefs.getUChar("camera", 1)) {
+      delay(5000);
+      ESP.restart();
+    }
+    Serial.println("カメラなしで続けます（ケーブルを確認してください。状態の確認とファームウェアの書き換えはできます）");
   }
   wired = connectEthernet(ETH_TIMEOUT_MS);
   if (!wired && !connectWifi(newFirmware ? WIFI_TIMEOUT_NEW_FW_MS : WIFI_TIMEOUT_MS)) {
@@ -615,7 +634,7 @@ void setup() {
   udp.begin(UDP_PORT);
   startHttp();
   confirmFirmware();
-  setLed(0, 10, 0);
+  if (cameraOk) setLed(0, 10, 0);
 }
 
 void loop() {
@@ -631,6 +650,9 @@ void loop() {
   }
   ArduinoOTA.handle();
   pollUdp();
+
+  // カメラなしで動いているときは、ときどき再起動して試し直す（書き換え中と、サーボ・レーザーを動かしている間は待つ）
+  if (!cameraOk && !updating && !servoOn && !laserOn && millis() > CAMERA_RETRY_MS) ESP.restart();
 
   // 見張り役: NAS からの指令が途絶えたら止める
   unsigned long age = millis() - lastCmdMs;
@@ -660,6 +682,7 @@ void loop() {
   }
 
   // LED: 赤=レーザー点灯中 / 緑=NAS とつながっている / 黄=NAS からの指令なし / 青点滅=Wi-Fi 接続中 / 水色点滅=有線 LAN 接続中 / 白=書き換え中
+  //      赤点滅=カメラが動いていない
   static unsigned long ledAt = 0;
   if (millis() - ledAt > 200) {
     ledAt = millis();
@@ -669,6 +692,7 @@ void loop() {
       setLed(0, wired && on ? 10 : 0, on ? (wired ? 10 : 20) : 0);
     }
     else if (laserOn) setLed(25, 0, 0);
+    else if (!cameraOk) setLed((millis() / 500) % 2 ? 25 : 0, 0, 0);
     else if (age < 2000) setLed(0, 10, 0);
     else setLed(10, 8, 0);
   }
