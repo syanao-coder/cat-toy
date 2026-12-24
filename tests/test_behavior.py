@@ -176,3 +176,30 @@ def test_no_go_zones_change_while_playing():
     assert cmd.reason == "禁止エリアのため消灯"
     b.set_no_go_zones([])
     assert any(b.step(i * DT, cat).laser_on for i in range(400, 700))
+
+
+def test_shorter_cooldown_applies_to_current_break():
+    """休憩を短くしたら今の休憩も短くなり、長くしても今の休憩は延びない。"""
+    cfg = PlayConfig(session_max_s=2, start_delay_s=0, cooldown_s=1800)
+    b = PlayBehavior(cfg, AREA, (W, H), rng=random.Random(0))
+    cat, t = cat_at((320.0, 260.0)), 0.0
+    while b.mode is not Mode.COOLDOWN:
+        t += DT
+        b.step(t, cat)
+        assert t < 60
+    end = b.cooldown_until
+    cfg.cooldown_s = 7200
+    b.shorten_cooldown(t)
+    assert b.cooldown_until == end
+    cfg.cooldown_s = 600
+    b.shorten_cooldown(t)
+    assert b.cooldown_until == t + 600
+    b.step(t + 599, cat)
+    assert b.mode is Mode.COOLDOWN
+    b.step(t + 601, cat)
+    assert b.mode is not Mode.COOLDOWN
+
+    fresh = PlayBehavior(cfg, AREA, (W, H))
+    fresh.shorten_cooldown(100.0)  # 休憩中でなければ何も起きない
+    fresh.step(100.0, None)
+    assert fresh.mode is Mode.IDLE

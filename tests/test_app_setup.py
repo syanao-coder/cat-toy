@@ -317,3 +317,25 @@ def test_cancel_calibration(running, monkeypatch):
     result = get(base, "/api/status")["maintenance"]["result"]
     assert result["ok"] is False and "中止" in result["error"]
     assert not laser.is_on
+
+
+def test_play_settings_take_effect_at_once(running, tmp_path):
+    """遊ぶ時間帯などを操作画面で変えると、作り直さなくてもすぐ効く。"""
+    import datetime as dt
+
+    cfg, base, laser, pantilt = running
+    assert get(base, "/api/status")["in_active_hours"] is True
+    now = dt.datetime.now()
+    later = "-".join((now + dt.timedelta(hours=h)).strftime("%H:%M") for h in (2, 3))
+    r = post(base, "/api/play-settings", {"active_hours": later, "session_max_s": 420, "cooldown_s": 900})
+    assert r == {"ok": True, "active_hours": later, "session_max_s": 420.0, "cooldown_s": 900.0}
+    st = get(base, "/api/status")
+    assert (st["in_active_hours"], st["session_max_s"], st["cooldown_s"]) == (False, 420.0, 900.0)
+    post(base, "/api/play-settings", {"active_hours": ""})  # 送った項目だけが変わる
+    st = get(base, "/api/status")
+    assert (st["in_active_hours"], st["session_max_s"]) == (True, 420.0)
+    for bad in ({}, {"cooldown_s": None}, {"active_hours": "x"}, {"session_max_s": 999999}):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            post(base, "/api/play-settings", bad)
+        assert e.value.code == 400
+    assert load_full_config(tmp_path / "config.toml", environ={}).play.session_max_s == 420.0

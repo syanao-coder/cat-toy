@@ -125,3 +125,29 @@ def test_push_out_of_rect():
     assert push_out_of_rect((110.0, 130.0), r) == (99.0, 130.0)  # 左の辺がいちばん近い
     assert push_out_of_rect((150.0, 155.0), r) == (150.0, 161.0)  # 下の辺
     assert not point_in_rect(push_out_of_rect((150.0, 130.0), r), r)
+
+
+def test_play_time_settings_from_web(tmp_path):
+    from cattoy.config import load_full_config, save_ui_settings
+
+    path = tmp_path / "config.toml"
+    env = {"CATTOY_PLAY_ACTIVE_HOURS": "08:00-20:00"}
+    cfg = load_full_config(path, environ=env)
+    save_ui_settings(cfg, "play", {"active_hours": " 22:00 - 02:30 ", "session_max_s": 300, "cooldown_s": "3600"})
+    again = load_full_config(path, environ=env).play  # 作り直しても残り、YAML より優先する
+    assert (again.active_hours, again.session_max_s, again.cooldown_s) == ("22:00-02:30", 300.0, 3600.0)
+    save_ui_settings(cfg, "play", {"active_hours": ""})
+    assert load_full_config(path, environ=env).play.active_hours == ""  # 一日中
+
+    for bad in ("7時から", "07:00", "09:00-09:00", 7, None):
+        with pytest.raises(ValueError):
+            save_ui_settings(cfg, "play", {"active_hours": bad})
+    for bad in (0, 59, 3601, float("nan"), "長め"):
+        with pytest.raises(ValueError):
+            save_ui_settings(cfg, "play", {"session_max_s": bad})
+
+    # 1 つでも不正なら、ほかの項目も変えない
+    with pytest.raises(ValueError, match="休憩"):
+        save_ui_settings(cfg, "play", {"active_hours": "10:00-11:00", "session_max_s": 600, "cooldown_s": 1})
+    assert (cfg.play.active_hours, cfg.play.session_max_s) == ("", 300.0)
+    assert load_full_config(path, environ=env).play.active_hours == ""
