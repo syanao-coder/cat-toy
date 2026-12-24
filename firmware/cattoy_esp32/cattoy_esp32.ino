@@ -39,13 +39,15 @@
 #include <WiFiUdp.h>
 
 #include "esp_camera.h"
+#include "esp_core_dump.h"
+#include "esp_flash.h"
 #include "esp_http_server.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "servo_motion.h"
 #include "secrets.h"  // secrets.example.h をコピーして作る（Wi-Fi の SSID・パスワードなど）
 
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.5.1"
 
 // NAS が書き込む前に「このリポジトリのファームウェアか」「版とビルド日時」を確かめるための目印。消さないこと。
 // （目印のないファームウェアには遠隔更新や自動の巻き戻しが入っておらず、書き込むと設置したまま戻せなくなるため）
@@ -232,6 +234,24 @@ static void recordReset() {
                 lastState.magic && (lastState.flags & F_MOVING) ? "（直前にサーボが動いていた）" : "");
 }
 
+// 異常で止まったときは、止まった場所の記録（コアダンプ）が ESP32 の中に自動で残る。最後の 1 回分を読んで /status に出す。
+// pc・bt はプログラムの番地。同じ版の .elf と addr2line で、ソースの行に直せる（firmware/README.md）
+static char crashJson[420] = "null";
+static void readCrash() {
+  static esp_core_dump_summary_t sum;  // 大きいのでスタックに置かない
+  if (esp_core_dump_image_check() != ESP_OK || esp_core_dump_get_summary(&sum) != ESP_OK) return;
+  String bt;
+  char hex[16];
+  for (uint32_t i = 0; i < sum.exc_bt_info.depth && i < 16; i++) {
+    snprintf(hex, sizeof(hex), "%s0x%08lx", i ? " " : "", (unsigned long)sum.exc_bt_info.bt[i]);
+    bt += hex;
+  }
+  sum.exc_task[sizeof(sum.exc_task) - 1] = 0;
+  snprintf(crashJson, sizeof(crashJson), "{\"task\":\"%s\",\"cause\":%lu,\"pc\":\"0x%08lx\",\"bt\":\"%s\",\"cut\":%d,\"elf\":\"%.9s\"}",
+           sum.exc_task, (unsigned long)sum.ex_info.exc_cause, (unsigned long)sum.exc_pc, bt.c_str(), sum.exc_bt_info.corrupted ? 1 : 0,
+           (const char *)sum.app_elf_sha256);
+}
+
 static void restartNow() {
   saveLastState(true);
   ESP.restart();
@@ -366,7 +386,7 @@ static esp_err_t captureHandler(httpd_req_t *req) {
 }
 
 static esp_err_t statusHandler(httpd_req_t *req) {
-  static char json[1400];  // 状態を返すのはこのサーバーの 1 つの処理だけなので、使い回してよい
+  static char json[2000];  // 状態を返すのはこのサーバーの 1 つの処理だけなので、使い回してよい
   const esp_partition_t *running = esp_ota_get_running_partition();
   snprintf(json, sizeof(json),
            "{\"fw\":\"%s\",\"built\":\"%s %s\",\"partition\":\"%s\",\"uptime_s\":%lu,\"link\":\"%s\",\"rssi\":%d,"
@@ -375,7 +395,8 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            "\"camera\":%d,\"camera_fails\":%d,\"free_heap\":%u,\"min_heap\":%u,\"free_psram\":%u,"
            "\"moving\":%d,\"speed\":%d,\"accel\":%d,"
            "\"reset\":\"%s\",\"boots\":%lu,\"brownouts\":%lu,\"crashes\":%lu,\"power_ons\":%lu,"
-           "\"last\":{\"known\":%d,\"planned\":%d,\"uptime_s\":%lu,\"servo\":%d,\"moving\":%d,\"laser\":%d}}",
+           "\"last\":{\"known\":%d,\"planned\":%d,\"uptime_s\":%lu,\"servo\":%d,\"moving\":%d,\"laser\":%d},"
+           "\"reset_code\":%d,\"crash\":%s}",
            FW_VERSION, __DATE__, __TIME__, running ? running->label : "?", millis() / 1000, wired ? "eth" : "wifi",
            wired ? 0 : WiFi.RSSI(), wired ? "" : wifiSsid.c_str(), netIp().toString().c_str(), netMac().c_str(), laserOn ? 1 : 0, servoOn ? 1 : 0,
            (int)lroundf(panAxis.pos), (int)lroundf(tiltAxis.pos),
@@ -385,7 +406,7 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            resetName(resetReason), (unsigned long)bootCount, (unsigned long)brownoutCount, (unsigned long)crashCount,
            (unsigned long)powerOnCount, lastState.magic ? 1 : 0, lastState.flags & F_PLANNED ? 1 : 0,
            (unsigned long)lastState.uptimeS, lastState.flags & F_SERVO ? 1 : 0, lastState.flags & F_MOVING ? 1 : 0,
-           lastState.flags & F_LASER ? 1 : 0);
+           lastState.flags & F_LASER ? 1 : 0, (int)resetReason, crashJson);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -492,6 +513,21 @@ static esp_err_t updateHandler(httpd_req_t *req) {
   Serial.println("書き換えました。再起動します");
   rebootAt = millis() + 500;
   return reply(req, "200 OK", "OK");
+}
+
+// 止まった場所の記録（コアダンプ）をそのまま送る。メモリの中身（合言葉などを含みうる）なので、合言葉を知っている相手だけに渡す
+static esp_err_t coredumpHandler(httpd_req_t *req) {
+  if (!authorized(req)) return reply(req, "403 Forbidden", "key が違います");
+  size_t addr = 0, size = 0;
+  if (esp_core_dump_image_get(&addr, &size) != ESP_OK) return reply(req, "404 Not Found", "記録はありません");
+  httpd_resp_set_type(req, "application/octet-stream");
+  static uint8_t buf[1024];
+  for (size_t done = 0; done < size;) {
+    size_t n = size - done < sizeof(buf) ? size - done : sizeof(buf);
+    if (esp_flash_read(NULL, buf, addr + done, n) != ESP_OK || httpd_resp_send_chunk(req, (const char *)buf, n) != ESP_OK) return ESP_FAIL;
+    done += n;
+  }
+  return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 static esp_err_t rebootHandler(httpd_req_t *req) {
@@ -613,6 +649,7 @@ static void startHttp() {
     registerGet(ctrlHttpd, "/status", statusHandler);
     registerUri(ctrlHttpd, "/update", HTTP_POST, updateHandler);
     registerUri(ctrlHttpd, "/reboot", HTTP_POST, rebootHandler);
+    registerUri(ctrlHttpd, "/coredump", HTTP_POST, coredumpHandler);
     registerUri(ctrlHttpd, "/wifi", HTTP_POST, wifiHandler);
     registerUri(ctrlHttpd, "/motion", HTTP_POST, motionHandler);
   }
@@ -770,6 +807,7 @@ void setup() {
 
   prefs.begin("cattoy", false);
   recordReset();
+  readCrash();
   servoSpeed = constrain(prefs.getFloat("speed", SERVO_SPEED_US), (float)SERVO_SPEED_MIN, (float)SERVO_SPEED_MAX);
   servoAccel = constrain(prefs.getFloat("accel", SERVO_ACCEL_US), (float)SERVO_ACCEL_MIN, (float)SERVO_ACCEL_MAX);
   idfPendingVerify = isNewFirmware();
