@@ -52,6 +52,8 @@ def load_calibration(cfg: Config, image_size: tuple[int, int]) -> Calibration:
                 f"キャリブレーション時の画像サイズ {cal.image_size} と現在の設定 {image_size} が違います。"
                 " calibrate をやり直してください。"
             )
+        if cal.rms_px > cfg.calibration.max_rms_px:
+            raise SystemExit(f"保存されている位置合わせの誤差が大きすぎるので使いません（{cal.rms_px:.0f} px）。")
         return cal
     if cfg.servo.backend == "mock":
         log.warning("キャリブレーションファイルがないため、仮の対応付けで動かします（mock 用）")

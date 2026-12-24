@@ -7,7 +7,7 @@ import types
 import numpy as np
 import pytest
 
-from cattoy import calibrate, hardware
+from cattoy import app, calibrate, hardware
 from cattoy.calibration import Calibration
 from cattoy.config import Config
 from test_calibration import floor_point, project
@@ -64,15 +64,18 @@ class DelayedRoom(VirtualRoom):
 
     def __init__(self, laser, pantilt):
         super().__init__(laser, pantilt)
-        self.on_since = None
+        self.on_since = 0.0
+        turn_on = laser.on
+
+        def on():
+            self.on_since = time.monotonic()
+            turn_on()
+
+        laser.on = on
 
     def read(self):
         time.sleep(0.03)
-        if self.laser.is_on and self.on_since is None:
-            self.on_since = time.monotonic()
-        if not self.laser.is_on:
-            self.on_since = None
-        visible = self.on_since is not None and time.monotonic() - self.on_since >= 0.2
+        visible = self.laser.is_on and time.monotonic() - self.on_since >= 0.2
         if not visible:
             return self.bg.copy()
         return super().read()
@@ -141,3 +144,69 @@ def test_gives_up_when_cat_stays(small_room):
         calibrate.calibrate_with(cfg, room, laser, pantilt, watch=Visitor(laser, 12, 10**9))
     assert not laser.is_on and not pantilt.attached
     assert not (cfg.base_dir / "calibration.json").exists()
+
+
+class NoisyRoom(VirtualRoom):
+    """暗い部屋の映像。画素ごとのざらつきが大きい（実機の夜の映像では、1 枚どうしの差が必ず 60 を超えた）。"""
+
+    def __init__(self, laser, pantilt, visible=True):
+        super().__init__(laser, pantilt)
+        self.rng, self.visible = np.random.default_rng(1), visible
+
+    def read(self):
+        img = super().read() if self.visible else self.bg
+        noise = self.rng.standard_normal((480, 640, 1), dtype=np.float32) * 14
+        return np.clip(img + noise, 0, 255).astype(np.uint8)
+
+
+def noisy(small_room, visible):
+    cfg, _, laser, pantilt, clock = small_room
+    room = NoisyRoom(laser, pantilt, visible)
+    room.read_with_time = lambda: (room.read(), calibrate.time.monotonic())
+    return cfg, room, laser, pantilt
+
+
+def test_dark_noisy_room(small_room):
+    cfg, room, laser, pantilt = noisy(small_room, visible=True)
+    a, b = room.read(), room.read()
+    assert (np.clip(b.astype(int) - a, 0, None) * [1, 1, 2]).sum(axis=2).max() > 60  # 1 枚どうしの差では、点がなくても見つかってしまう
+    cal = calibrate.calibrate_with(cfg, room, laser, pantilt)
+    assert len(cal.points) == 16 and cal.rms_px < 2.0
+
+
+def test_noise_is_not_taken_for_the_dot(small_room):
+    """レーザーがカメラに写らないときは、ざらつきを点と間違えず、やめて前の結果を残す。"""
+    cfg, room, laser, pantilt = noisy(small_room, visible=False)
+    path = cfg.base_dir / "calibration.json"
+    path.write_text("前の結果", encoding="utf-8")
+    with pytest.raises(calibrate.CalibrationAborted, match="カメラに写りません"):
+        calibrate.calibrate_with(cfg, room, laser, pantilt)
+    assert path.read_text(encoding="utf-8") == "前の結果"
+    assert not laser.is_on and not pantilt.attached
+
+
+def test_bad_result_is_not_used(small_room, monkeypatch):
+    """狙いと違う所を照らさないよう、誤差の大きい結果は保存も読み込みもしない。"""
+    cfg, room, laser, pantilt, clock = small_room
+    rng = np.random.default_rng(3)
+    monkeypatch.setattr(calibrate, "measure_latency", lambda *a, **k: 0.1)
+    monkeypatch.setattr(calibrate, "find_laser_dot", lambda *a, **k: tuple(rng.uniform((0, 0), (640, 480))))
+    with pytest.raises(calibrate.CalibrationAborted, match="誤差が大きすぎる"):
+        calibrate.calibrate_with(cfg, room, laser, pantilt)
+    path = cfg.base_dir / "calibration.json"
+    assert not path.exists()
+    bad = Calibration.fit([(*rng.uniform((0, 0), (640, 480)), p, t) for p in range(60, 121, 10) for t in range(35, 76, 8)], (640, 480), 5)
+    assert bad.rms_px > cfg.calibration.max_rms_px
+    bad.save(path)  # 前の版が保存していたもの
+    assert app.try_load_calibration(cfg, (640, 480)) is None
+    cfg.calibration.max_rms_px = 1000
+    assert app.try_load_calibration(cfg, (640, 480)) is not None
+
+
+def test_too_few_points(small_room, monkeypatch):
+    cfg, room, laser, pantilt, clock = small_room
+    found = iter([(100.0 + k, 100.0) for k in range(5)])
+    monkeypatch.setattr(calibrate, "measure_latency", lambda *a, **k: 0.1)
+    monkeypatch.setattr(calibrate, "find_laser_dot", lambda *a, **k: next(found, None))
+    with pytest.raises(calibrate.CalibrationAborted, match="5 か所でしか"):
+        calibrate.calibrate_with(cfg, room, laser, pantilt)

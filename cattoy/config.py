@@ -82,7 +82,9 @@ class CalibrationConfig:
     grid: int = 9  # パン・チルトそれぞれの格子点数（9×9=81 点で約 2 分）
     settle_s: float = 0.5  # サーボ移動後の待ち時間
     poly_degree: int = 5  # 点が少ないときは自動で下げる
-    min_dot_intensity: int = 60  # レーザー点灯・消灯の差分の最小値（0〜765）
+    min_dot_intensity: int = 60  # レーザー点灯・消灯の差分の最小値（0〜1020）
+    min_points: int = 12  # 見つかった点がこれより少なければ、結果を使わない
+    max_rms_px: float = 25.0  # 誤差がこれより大きければ、結果を使わない（狙いと違う所を照らすため）
 
 
 @dataclass

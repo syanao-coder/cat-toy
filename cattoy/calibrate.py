@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from .calibration import Calibration, find_laser_dot, grid_angles
+from .calibration import Calibration, dot_score, find_laser_dot, grid_angles
 from typing import Callable
 
 from .config import Config
@@ -22,6 +22,8 @@ log = logging.getLogger(__name__)
 
 CLEAR_HOLD_S = 3.0  # 猫や人が見えなくなってから、この秒数たったら再開する
 CLEAR_TIMEOUT_S = 120.0  # 猫や人がこれだけ映り続けたら、位置合わせをやめる
+FRAMES_OFF, FRAMES_ON = 2, 3  # 1 点ごとに撮る枚数（消灯は点灯の前と後にこの枚数ずつ。暗い映像のざらつきを点と間違えないため）
+FIRST_LOOK_S = 1.0  # 映像の遅れがまだ分からないとき、点灯・消灯が映像に出るまで待つ時間
 
 
 class CalibrationAborted(RuntimeError):
@@ -74,34 +76,54 @@ def calibrate_with(
         camera.set_streaming(True)
         angles = grid_angles((s.pan_min, s.pan_max), (s.tilt_min, s.tilt_max), c.grid)
         points: list[tuple[float, float, float, float]] = []
-        pantilt.move(*angles[len(angles) // 2])
-        time.sleep(1.0)
-        clear_frame()
         report("映像の遅れを測っています")
-        latency = measure_latency(camera, laser, c.min_dot_intensity, clear=clear_frame)
+        latency = None
+        for k in (4, 2, 6, 1, 7):  # 範囲の真ん中から。家具の陰などで写らなければ、別の向きで試す
+            pantilt.move(*angles[len(angles) * k // 8])
+            time.sleep(1.0)
+            latency = measure_latency(camera, laser, c.min_dot_intensity, clear=clear_frame)
+            if latency is not None:
+                break
+        if latency is None:
+            raise CalibrationAborted(
+                "レーザーの点がカメラに写りません。レーザーが点くか、カメラに写る範囲に向いているか、部屋が明るすぎないかを確認してください"
+            )
         log.info("映像の遅れ: %.0f ms", latency * 1000)
         settle = max(c.settle_s, latency + 0.2)  # 遅れがあると、前の点灯が次の「消灯」画像に写り込むため
+        shown = max(0.15, latency + 0.1)  # 点灯・消灯が映像に出るまで
         last_frame = camera.read_fresh()
         for i, (pan, tilt) in enumerate(angles, 1):
             report(f"測定中 {i}/{len(angles)}（見つかった点 {len(points)}）")
             pantilt.move(pan, tilt)
             time.sleep(settle)
-            off = clear_frame()
+            off = [clear_frame(), *_grab(camera, FRAMES_OFF - 1)]
             laser.on()
-            time.sleep(max(0.15, latency + 0.1))
-            on = camera.read_fresh().copy()
+            time.sleep(shown)
+            on = [camera.read_fresh().copy(), *_grab(camera, FRAMES_ON - 1)]
             laser.off()
+            time.sleep(shown)
+            off += [camera.read_fresh().copy(), *_grab(camera, FRAMES_OFF - 1)]
             dot = find_laser_dot(off, on, c.min_dot_intensity)
             if dot is None:
                 log.info("[%2d/%d] pan=%5.1f tilt=%5.1f → 見つかりません", i, len(angles), pan, tilt)
             else:
                 points.append((dot[0], dot[1], pan, tilt))
                 log.info("[%2d/%d] pan=%5.1f tilt=%5.1f → (%.1f, %.1f)", i, len(angles), pan, tilt, *dot)
-            last_frame = off
+            last_frame = off[0]
             if on_frame is not None:
-                on_frame(_draw_points(on, points, None))
+                on_frame(_draw_points(on[-1], points, None))
 
+        if len(points) < c.min_points:
+            raise CalibrationAborted(
+                f"レーザーの点が {len(points)} か所でしか見つかりませんでした（{c.min_points} か所以上必要）。"
+                "動く範囲がカメラに写っているか、部屋が明るすぎないかを確認してください"
+            )
         cal = Calibration.fit(points, camera.size, c.poly_degree)
+        if cal.rms_px > c.max_rms_px:  # 狙いと違う所を照らすので、使わない
+            raise CalibrationAborted(
+                f"誤差が大きすぎるので、この結果は使いません（{cal.rms_px:.0f} px。{c.max_rms_px:.0f} px 以下が必要）。"
+                "人や猫がいないこと、鏡など光を反射する物がないことを確認して、やり直してください"
+            )
         cal.latency_s = latency
         path = cfg.resolve(c.path)
         cal.save(path)
@@ -151,31 +173,54 @@ def wait_until_clear(
         found = watch(frame)
 
 
+def _grab(camera: Camera, n: int) -> list[np.ndarray]:
+    return [camera.read().copy() for _ in range(n)]
+
+
 def measure_latency(
     camera, laser, min_intensity: int, trials: int = 5, timeout: float = 3.0,
     clear: Callable[[], np.ndarray] | None = None,
-) -> float:
+) -> float | None:
     """レーザーを点けてから、その光がカメラ画像に写るまでの時間（中央値）を測る。
 
-    映像がネットワーク経由で届く分の遅れを、追跡の先読みに使う。点が見つからなければ 0。
+    映像がネットワーク経由で届く分の遅れを、追跡の先読みに使う。点が見つからなければ None。
+    先に点の位置を確かめ、そこが明るくなるまでの時間を測る（映像のざらつきを点と間違えないため）。
     """
-    results = []
-    for _ in range(trials):
+    def dark() -> list[np.ndarray]:
+        return [clear() if clear is not None else camera.read_fresh().copy(), *_grab(camera, FRAMES_ON - 1)]
+
+    try:
         laser.off()
-        time.sleep(0.5)
-        off = clear() if clear is not None else camera.read_fresh().copy()
-        t0 = time.monotonic()
+        time.sleep(FIRST_LOOK_S)
+        off = dark()
         laser.on()
-        while time.monotonic() - t0 < timeout:
-            frame, t = camera.read_with_time()
-            if find_laser_dot(off, frame, min_intensity) is not None:
-                results.append(max(t - t0, 0.0))
-                break
+        time.sleep(FIRST_LOOK_S)
+        on = [camera.read_fresh().copy(), *_grab(camera, FRAMES_ON - 1)]
         laser.off()
-    if not results:
-        log.warning("映像の遅れを測れませんでした（レーザーの点が写っていません）。0 として扱います")
-        return 0.0
-    return float(np.median(results))
+        time.sleep(FIRST_LOOK_S)
+        off += [camera.read_fresh().copy(), *_grab(camera, FRAMES_ON - 1)]
+        dot = find_laser_dot(off, on, min_intensity)
+        if dot is None:
+            return None
+        x, y = int(round(dot[0])), int(round(dot[1]))
+        spot = (slice(max(y - 6, 0), y + 7), slice(max(x - 6, 0), x + 7))
+        # 点のまわりだけを見る。はっきり写ったときの半分の明るさになったら「写った」とみなす
+        half = float(dot_score([f[spot] for f in off], [f[spot] for f in on]).max()) / 2
+        results = []
+        for _ in range(trials):
+            before = [f[spot] for f in dark()]
+            t0 = time.monotonic()
+            laser.on()
+            while time.monotonic() - t0 < timeout:
+                frame, t = camera.read_with_time()
+                if t > t0 and float(dot_score(before, [frame[spot]]).max()) >= half:
+                    results.append(t - t0)
+                    break
+            laser.off()
+            time.sleep(0.5 if not results else max(0.5, results[-1] + 0.2))
+        return float(np.median(results)) if results else None
+    finally:
+        laser.off()
 
 
 def _draw_points(frame: np.ndarray, points: list[tuple[float, float, float, float]], cal: Calibration | None) -> np.ndarray:

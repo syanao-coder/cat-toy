@@ -115,3 +115,9 @@ def test_find_laser_dot_none_when_absent_or_lighting_changed():
     assert find_laser_dot(off, off.copy()) is None
     brighter = np.clip(off.astype(int) + 60, 0, 255).astype(np.uint8)
     assert find_laser_dot(off, brighter) is None
+
+
+def test_find_laser_dot_rejects_two_spots():
+    """鏡の反射や動いた物で、明るくなった所が 2 つあるときは信用しない。"""
+    off = _scene()
+    assert find_laser_dot(off, _with_dot(_with_dot(off, 200, 300), 420, 120)) is None
