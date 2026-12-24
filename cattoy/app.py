@@ -5,6 +5,9 @@
 
 検出は遅いので、制御を別ループにして外挿することでレーザーの動きを滑らかにしている。
 
+ESP32 とのやりとりが切れても（再起動・LAN の抜けなど）、アプリは止まらずに待ち、戻ってきたら続ける。
+その間はレーザーを消す。IP アドレスが変わったときは、覚えている MAC アドレスを手がかりに探し直す。
+
 負荷を下げるため、映像スレッドは状況に応じて 3 段階で動く。
   off      OFF・動作時間外・休憩中          映像も認識も止める（プレビューを見ている間だけ映像を取る）
   standby  ON で猫がいない                  standby_interval_s ごとに 1 枚だけ認識する
@@ -20,8 +23,10 @@ import os
 import signal
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
+from . import __version__
 from .behavior import Command, Mode, PlayBehavior
 from .calibration import Calibration
 from .config import Config, is_active_time
@@ -32,6 +37,10 @@ from .tracker import CatTracker, Detection
 log = logging.getLogger(__name__)
 
 PERSON_HOLD_S = 1.5  # 人を最後に検出してからこの秒数は消灯を続ける
+VIDEO_STALE_S = 1.5  # 新しい映像がこれだけ届かなければ消灯する（猫や人の今の位置が分からないため）
+VIDEO_RETRY_S = 1.0  # ESP32 の映像が取れなかったとき、次に試すまでの時間
+SEARCH_AFTER_S = 20.0  # ESP32 とこれだけつながらなければ、LAN の中を探し直す
+SEARCH_EVERY_S = 120.0  # 見つからないとき、次に探すまでの時間
 
 
 def load_calibration(cfg: Config, image_size: tuple[int, int]) -> Calibration:
@@ -171,6 +180,11 @@ class _Shared:
         self.vision = "off"
         self.esp32: dict | None = None
         self.camera_down = False  # ESP32 とは通信できるが、カメラが動いていない
+        self.frame_at = -1e9  # 認識に使った映像のうち、いちばん新しいものが届いた時刻
+        self.video_lost = False  # ESP32 の映像が取れない（待って試し続けている）
+        self.reboots: deque[dict] = deque(maxlen=20)  # 動いている間に気づいた ESP32 の再起動
+        self.reboot_count = 0
+        self.last_status: dict | None = None  # 最後につながったときの状態
         self.error: BaseException | None = None
 
 
@@ -191,6 +205,25 @@ class PlaySetup:
 
 AIM_IDLE_S = 60.0  # 可動範囲の調整で、操作がこれだけないと終了する
 AIM_LASER_S = 20.0  # 調整中のレーザーは、操作がこれだけないと消す
+AIM_HOLD_MAX_S = 900.0  # 向きを止めておける最長の時間
+APP_BUILD = " ".join(x for x in (__version__, os.environ.get("CATTOY_BUILD", "")) if x)  # CATTOY_BUILD はイメージを作るときに入る
+
+RESET_TEXT = {
+    "brownout": "電圧の低下", "glitch": "電源の乱れ", "poweron": "電源が入った（瞬断の可能性）",
+    "panic": "プログラムの異常", "watchdog": "プログラムの停止", "software": "自分から再起動",
+}
+
+
+def reset_text(reboot: dict) -> str:
+    text = RESET_TEXT.get(reboot.get("reset", ""), "理由は不明")
+    return text + ("・サーボが動いている最中" if reboot.get("moving") else "")
+
+
+def rebooted(prev: dict, st: dict) -> bool:
+    """2 回の状態の間に ESP32 が再起動したか。"""
+    if "boots" in prev and "boots" in st:  # 0.5.0 から
+        return st["boots"] != prev["boots"]
+    return st.get("uptime_s", 0) < prev.get("uptime_s", 0)
 
 
 class Maintenance:
@@ -203,6 +236,8 @@ class Maintenance:
         self.result: dict | None = None
         self.last_aim = 0.0
         self.aim_laser = False
+        self.aim_hold = AIM_IDLE_S
+        self.cancel = threading.Event()  # 位置合わせの中止
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -238,15 +273,22 @@ def _json_body(body: bytes) -> dict:
 
 
 def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None = None) -> None:
-    from .calibrate import calibrate_with
+    from .calibrate import CalibrationAborted, calibrate_with
     from .config import normalize_zones, save_ui_settings
     from .detector import YoloOnnxDetector
+    from .discover import HostBook, device_id, scan
 
     stop = stop or threading.Event()
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.set())
 
+    book: HostBook | None = None
+    if cfg.esp32.host:
+        book = HostBook(cfg.resolve(cfg.esp32.found_path), cfg.esp32.host)
+        if book.host != cfg.esp32.host:
+            log.info("ESP32 は、前に見つけた %s を使います（設定では %s）", book.host, cfg.esp32.host)
+            cfg.esp32.host = book.host
     camera = make_camera(cfg.camera, cfg.esp32)
     laser = make_laser(cfg.laser, cfg.esp32)
     pantilt = make_pantilt(cfg.servo, cfg.esp32)
@@ -271,6 +313,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             now = time.monotonic()
             with shared.lock:
                 cmd, fps, vision, esp, person_at = shared.cmd, shared.fps, shared.vision, shared.esp32, shared.person_seen_at
+                video_lost, reboots = shared.video_lost, list(shared.reboots)
             p = play
             active = active_now()
             mode = p.behavior.mode if p else Mode.IDLE
@@ -282,6 +325,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 label = "可動範囲の調整中"
             elif p is None:
                 label = "位置合わせが必要です"
+            elif video_lost and vision != "off":
+                label = "映像が届くのを待っています"
             else:
                 label = state_label(store.enabled, active, mode, cooldown_left)
             s = cfg.servo
@@ -311,6 +356,10 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "today_play_s": round(store.today_play_s()),
                 "recent": store.recent(),
                 "esp32": esp,
+                "esp32_host": cfg.esp32.host,
+                "esp32_reboots": reboots,
+                "video_lost": video_lost,
+                "app": APP_BUILD,
                 "maintenance": m,
                 "no_go_zones": cfg.play.no_go_zones,
                 "servo": {
@@ -327,13 +376,27 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 if maint.mode == "calibrating":
                     raise ValueError("位置合わせはすでに実行中です")
                 maint.mode, maint.message, maint.result = "calibrating", "準備しています", None
+                maint.cancel.clear()
+            reboots_before = shared.reboot_count
+
+            def watch(frame) -> str | None:
+                """位置合わせの間の見張り。猫や人が映っていれば、その名前を返す。"""
+                if stop.is_set() or maint.cancel.is_set():
+                    raise CalibrationAborted("中止しました。前の位置合わせの結果はそのまま残っています")
+                if shared.reboot_count != reboots_before:
+                    why = reset_text(shared.reboots[-1]) if shared.reboots else ""
+                    raise CalibrationAborted(f"途中で ESP32 が再起動したので、中止しました（{why}）。電源を確認してください")
+                labels = {x.label for x in detector.detect(frame)}
+                if "cat" in labels:
+                    return "猫"
+                return "人" if "person" in labels and cfg.play.person_safety else None
 
             def worker() -> None:
                 nonlocal play
                 try:
                     new_cal = calibrate_with(
                         cfg, camera, laser, pantilt, progress=maint.set_message,
-                        on_frame=preview.update if preview is not None else None,
+                        on_frame=preview.update if preview is not None else None, watch=watch,
                     )
                     new_play = PlaySetup(cfg, new_cal, size)
                     play = new_play
@@ -342,6 +405,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         "latency_ms": round(new_cal.latency_s * 1000),
                     }
                     log.info("操作画面からの位置合わせが終わりました: %s", result)
+                except CalibrationAborted as e:
+                    log.warning("位置合わせを中止しました: %s", e)
+                    result = {"ok": False, "error": str(e)}
                 except Exception as e:  # 失敗しても遊びは前の状態のまま続ける
                     log.exception("位置合わせに失敗しました")
                     result = {"ok": False, "error": str(e)}
@@ -353,18 +419,25 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             threading.Thread(target=worker, name="calibrate", daemon=True).start()
             return {"ok": True}
 
+        def cancel_calibration(_: bytes) -> dict:
+            maint.cancel.set()
+            return {"ok": True}
+
         def aim(body: bytes) -> dict:
             data = _json_body(body)
             s = cfg.servo
             pan = float(data.get("pan", pantilt.pan))
             tilt = float(data.get("tilt", pantilt.tilt))
             want_laser = bool(data.get("laser", False))
+            # サーボの羽根を付けるときなど、しばらく同じ向きで止めておきたいときは hold_s で延ばせる
+            hold = min(max(float(data.get("hold_s", AIM_IDLE_S)), 1.0), AIM_HOLD_MAX_S)
             with maint.lock:
                 if maint.mode == "calibrating":
                     raise ValueError("位置合わせ中です")
                 maint.mode = "aim"
                 maint.last_aim = time.monotonic()
                 maint.aim_laser = want_laser
+                maint.aim_hold = hold
             # 調整中は保存済みの可動範囲を超えて動かせる（範囲を広げるため）。サーボの物理的な範囲には収める
             pan = min(max(pan, 0.0), s.actuation_range)
             tilt = min(max(tilt, 0.0), s.actuation_range)
@@ -412,6 +485,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
         def maintenance_actions() -> dict:
             actions = {
                 "/api/calibrate": start_calibration,
+                "/api/calibrate/cancel": cancel_calibration,
                 "/api/aim": aim,
                 "/api/aim/stop": stop_aim,
                 "/api/servo-limits": save_servo_limits,
@@ -428,9 +502,25 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     firmware.reboot(cfg.esp32)
                     return {"ok": True}
 
-                actions.update({"/api/esp32/firmware": update, "/api/esp32/reboot": reboot})
+                def motion(body: bytes) -> dict:
+                    data = _json_body(body)
+                    try:
+                        speed, accel = int(data["speed"]), int(data["accel"])
+                    except (KeyError, TypeError) as e:
+                        raise ValueError("speed と accel を数字で送ってください") from e
+                    firmware.set_motion(cfg.esp32, speed, accel)
+                    return {"ok": True}
+
+                def find(_: bytes) -> dict:
+                    return {"ok": True, **search_esp32(any_device=True)}
+
+                actions.update({
+                    "/api/esp32/firmware": update, "/api/esp32/reboot": reboot,
+                    "/api/esp32/motion": motion, "/api/esp32/find": find,
+                })
             return actions
 
+        link = getattr(pantilt, "link", None)
         port = web_port if web_port is not None else cfg.runtime.web_port
         if port:
             from .preview import PreviewServer
@@ -442,16 +532,54 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
         # ---------------------------------------------------------------- 映像
 
-        link = getattr(pantilt, "link", None)
-
         def poll_esp32() -> dict | None:
             """ESP32 の状態を取得して覚える。"""
             st = link.status() if link is not None else None
+            reboot = None
             with shared.lock:
+                prev = shared.last_status
                 shared.esp32 = {"online": st is not None, **(st or {})}
                 if st is not None:  # つながらない間（再起動中など）は、前に分かったことを保つ
                     shared.camera_down = st.get("camera", 1) == 0  # 0.3.x までは camera の項目がない
+                    if prev is not None and rebooted(prev, st):
+                        last = st.get("last") or {}
+                        reboot = {
+                            "at": dt.datetime.now().isoformat(timespec="seconds"),
+                            "reset": st.get("reset", ""),  # 0.4.x までは理由が分からない
+                            "moving": bool(last.get("known") and last.get("moving")),
+                        }
+                        shared.reboots.append(reboot)
+                        shared.reboot_count += 1
+                    shared.last_status = st
+            if reboot is not None:
+                log.warning("ESP32 が再起動しました（%s）", reset_text(reboot))
+            if st is not None and book is not None:
+                book.remember(cfg.esp32.host, str(st.get("mac", "")))
             return st
+
+        def search_esp32(any_device: bool = False) -> dict:
+            """LAN の中で ESP32 を探し、見つかったらそこへつなぎ替える。
+
+            any_device: まだ一度もつながったことがなくても、1 台だけ見つかればそれを使う（操作画面のボタンを押したとき）。
+            """
+            assert book is not None and link is not None
+            before = cfg.esp32.host
+            found = scan(book.configured, cfg.esp32.http_port)
+            if not found and before != book.configured:
+                found = scan(before, cfg.esp32.http_port)
+            same = [d for d in found if book.device and device_id(d["mac"]) == book.device]
+            pick = same or (found if any_device else [])
+            if not pick:
+                raise RuntimeError("見つかりませんでした。ESP32 の電源と LAN・Wi-Fi を確認してください")
+            if len(pick) > 1 and before not in [d["host"] for d in pick] and not same:
+                raise RuntimeError("cat-toy の ESP32 が複数見つかりました: " + "、".join(d["host"] for d in pick))
+            host = before if before in [d["host"] for d in pick] else pick[0]["host"]
+            if host != before:
+                log.info("ESP32 の場所が変わりました: %s → %s", before, host)
+                cfg.esp32.host = host
+                link.set_host(host)
+            poll_esp32()
+            return {"host": host, "changed": host != before}
 
         def vision_mode(now: float, p: PlaySetup | None) -> str:
             if p is None or not store.enabled or not active_now() or p.behavior.mode is Mode.COOLDOWN:
@@ -484,11 +612,20 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     camera.set_streaming(mode == "active" or viewing)
                     try:
                         frame, arrived = camera.read_with_time()
-                    except (OSError, RuntimeError):
-                        if link is None or poll_esp32() is None or not shared.camera_down:
+                    except (OSError, RuntimeError) as e:
+                        if link is None:  # つないであるカメラ: 開き直しが要るので、止めて再起動に任せる
                             raise
-                        log.warning("ESP32 のカメラが動いていません。カメラのケーブルを確認してください")
+                        poll_esp32()
+                        if shared.camera_down:
+                            log.warning("ESP32 のカメラが動いていません。カメラのケーブルを確認してください")
+                        elif not shared.video_lost:
+                            log.warning("ESP32 の映像が取れません。届くまで待ちます: %s", e)
+                        with shared.lock:
+                            shared.video_lost = not shared.camera_down
+                        stop.wait(VIDEO_RETRY_S)
                         continue
+                    if shared.video_lost:
+                        log.info("ESP32 の映像が戻りました")
                     if maint.mode == "calibrating":
                         continue
                     dets: list[Detection] = detector.detect(frame) if mode != "off" else []
@@ -497,6 +634,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         t = arrived - p.latency  # 実際に撮影されたおおよその時刻
                         p.tracker.update(t, [x for x in dets if x.label == "cat"])
                     with shared.lock:
+                        shared.video_lost = False
+                        if mode != "off":
+                            shared.frame_at = arrived
                         if any(x.label == "person" for x in dets):
                             shared.person_seen_at = arrived
                         shared.fps = 0.8 * shared.fps + 0.2 / max(now - last, 1e-3)
@@ -522,10 +662,20 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             def esp32_poll_loop() -> None:
                 """ESP32 の状態を 1 秒ごとに取得する。本体のボタンが押されたら ON/OFF を切り替える。"""
                 last_button: int | None = None
+                online_at, searched_at = time.monotonic(), -1e9
                 while not stop.wait(1.0):
                     st = poll_esp32()
+                    now = time.monotonic()
                     if st is None:
+                        if book is not None and book.device and now - online_at > SEARCH_AFTER_S and now - searched_at > SEARCH_EVERY_S:
+                            log.info("ESP32 とつながらないので、LAN の中を探します")
+                            try:
+                                search_esp32()
+                            except (RuntimeError, ValueError) as e:
+                                log.info("%s", e)
+                            searched_at = time.monotonic()
                         continue
+                    online_at = now
                     button = int(st.get("button", 0))
                     if last_button is not None and button > last_button:
                         store.toggle()
@@ -553,12 +703,12 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             dt_s, last_t = now - last_t, now
             p = play
             with maint.lock:
-                m_mode, idle = maint.mode, now - maint.last_aim
+                m_mode, idle, hold = maint.mode, now - maint.last_aim, maint.aim_hold
             if m_mode == "aim":
                 # 可動範囲の調整中: サーボとレーザーは調整側が動かす。放っておかれたら安全側に戻す
                 if idle > AIM_LASER_S:
                     laser.off()
-                if idle > AIM_IDLE_S:
+                if idle > hold:
                     stop_aim()
                 cmd = Command(laser.is_on, None, Mode.IDLE, None, "可動範囲の調整中")
             elif m_mode == "calibrating":
@@ -571,7 +721,10 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     cat = p.tracker.state_at(now)
                     with shared.lock:
                         person = now - shared.person_seen_at < PERSON_HOLD_S
+                        stale = now - shared.frame_at > VIDEO_STALE_S
                     cmd = p.behavior.step(now, cat, person, active_now())
+                    if cmd.laser_on and stale:
+                        cmd.laser_on, cmd.reason = False, "映像が途切れたため消灯"
                     if cmd.mode is Mode.PLAY:
                         store.add_play(dt_s)
                 else:

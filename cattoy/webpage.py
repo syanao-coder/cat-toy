@@ -91,6 +91,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
 <h1>ねこレーザー</h1>
 
 <div id="offline" class="warn"></div>
+<div id="rebooted" class="warn"></div>
 <div id="needcal" class="warn">まだ位置合わせ（キャリブレーション）をしていません。下の「調整」から行ってください。</div>
 
 <section class="card hero">
@@ -135,6 +136,14 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
 <section class="card" id="adjust">
   <details id="adjustBox">
     <summary style="margin-top:0">調整（設置したとき・取り付けを動かしたとき）</summary>
+    <p style="font-size:14px;color:var(--sub)">組み立て: サーボの羽根や首を付けるとき、両方のサーボを真ん中（90°）に向けて 10 分間止めておきます。
+      <b>初めて押すときはサーボが勢いよく動く</b>ことがあるので、指を離しておいてください。</p>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <button class="plain" id="centerBtn">90° に合わせる</button>
+      <button class="plain" id="centerStop">力を抜く</button>
+    </div>
+    <div id="centerMsg" style="font-size:14px;margin:8px 0"></div>
+    <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
     <p style="font-size:14px;color:var(--sub)">① 可動範囲: スライダーでレーザーを動かし、<b>床の遊ばせたい範囲の端</b>を記録して保存します。
       人や猫の目に向けないでください。</p>
     <div class="row"><span>パン（左右）</span><span id="panVal">–</span></div>
@@ -154,8 +163,9 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
     <div id="limitMsg" style="font-size:14px;margin:8px 0"></div>
     <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
     <p style="font-size:14px;color:var(--sub)">② 位置合わせ: レーザーを 81 か所で点滅させ、カメラの映像とサーボの角度を対応付けます（約 3 分）。
-      <b>猫と人がいない状態で</b>行ってください。可動範囲を変えたら、やり直してください。</p>
+      <b>猫と人がいない状態で</b>行ってください（映っている間は、消灯して待ちます）。可動範囲を変えたら、やり直してください。</p>
     <button class="plain" id="calBtn">位置合わせを開始</button>
+    <button class="plain" id="calCancel" style="margin-top:8px" hidden>位置合わせを中止</button>
     <div id="calMsg" style="font-size:14px;margin:8px 0;white-space:pre-wrap"></div>
     <a id="calImg" href="/calibration.jpg" target="_blank" style="font-size:14px" hidden>結果の画像を見る</a>
   </details>
@@ -165,6 +175,18 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
   <details>
     <summary style="margin-top:0">メンテナンス（ESP32）</summary>
     <div id="fwInfo" style="font-size:14px;margin:10px 0"></div>
+    <div id="rebootLog" style="font-size:14px;margin:10px 0;white-space:pre-wrap"></div>
+    <button class="plain" id="findBtn">ESP32 を探す（IP アドレスが変わったとき）</button>
+    <div id="findMsg" style="font-size:14px;margin:8px 0"></div>
+    <div id="motionBox" hidden style="margin:12px 0">
+      <div style="font-size:14px;color:var(--sub)">サーボの動き（遅いほど静かで、電気の負担も小さくなります）</div>
+      <select id="motion" style="width:100%;padding:10px;margin-top:6px;font-size:15px;border-radius:10px">
+        <option value="4000,60000">標準（毎秒 360°）</option>
+        <option value="2600,30000">おだやか（毎秒 230°）</option>
+        <option value="1600,15000">静か（毎秒 140°。逃げる動きも遅くなる）</option>
+      </select>
+      <div id="motionMsg" style="font-size:14px;margin:8px 0"></div>
+    </div>
     <div style="font-size:14px;color:var(--sub)">新しいファームウェア（cattoy_esp32.ino.bin）</div>
     <input type="file" id="fwFile" accept=".bin" style="margin:8px 0;width:100%">
     <button class="plain" id="fwBtn">ファームウェアを書き換える</button>
@@ -172,6 +194,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
     <button class="plain" id="rebootBtn">ESP32 を再起動</button>
   </details>
 </section>
+<div id="appVer" style="text-align:center;font-size:12px;color:var(--sub)"></div>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -194,9 +217,14 @@ function render() {
   $('sub').textContent = sub.join('　');
 
   const off = $('offline');
-  if (st.esp32 && !st.esp32.online) { off.textContent = 'ESP32 とつながっていません（電源と LAN・Wi-Fi を確認してください）'; off.style.display = 'block'; }
+  if (st.esp32 && !st.esp32.online) { off.textContent = 'ESP32 とつながっていません（電源と LAN・Wi-Fi を確認してください。IP アドレスが変わったときは、下の「メンテナンス」の「ESP32 を探す」）'; off.style.display = 'block'; }
   else if (st.esp32 && st.esp32.camera === 0) { off.textContent = 'カメラが動いていません（カメラのケーブルを確認してください）'; off.style.display = 'block'; }
+  else if (st.video_lost) { off.textContent = 'ESP32 の映像が届きません。戻るまで、レーザーを消して待っています'; off.style.display = 'block'; }
   else off.style.display = 'none';
+  // 自分からでない再起動が、この 1 時間にあったら知らせる
+  const bad = (st.esp32_reboots || []).filter(r => r.reset !== 'software' && Date.now() - new Date(r.at) < 3600e3);
+  $('rebooted').style.display = bad.length ? 'block' : 'none';
+  if (bad.length) $('rebooted').textContent = 'ESP32 がこの 1 時間に ' + bad.length + ' 回、ひとりでに再起動しました（最後は ' + rebootText(bad[bad.length - 1]) + '）';
 
   $('today').textContent = fmtMin(st.today_play_s);
   const max = Math.max(60, ...st.recent.map(r => r[1]));
@@ -222,9 +250,23 @@ function render() {
     $('fwInfo').textContent = e.online
       ? 'ファームウェア ' + e.fw + '（' + (e.built || '') + '・' + (e.partition || '') + '）　起動から ' + fmtSpan(e.uptime_s || 0) +
         (e.mac ? '　IP ' + e.ip + '・MAC ' + e.mac : '')
-      : 'ESP32 とつながっていません';
+      : 'ESP32 とつながっていません（' + st.esp32_host + ' へつなごうとしています）';
+    const log = (st.esp32_reboots || []).slice(-5).reverse().map(r => '・' + r.at.slice(5, 16).replace('T', ' ') + '　' + rebootText(r));
+    const total = e.boots ? '起動 ' + e.boots + ' 回（電圧の低下 ' + e.brownouts + '・電源が入った ' + e.power_ons + '・異常 ' + e.crashes + '）' : '';
+    $('rebootLog').textContent = [total, log.length ? '最近の再起動:\\n' + log.join('\\n') : ''].filter(Boolean).join('\\n');
+    $('motionBox').hidden = !(e.online && e.speed);
+    if (e.online && e.speed && document.activeElement !== $('motion')) {
+      const v = e.speed + ',' + e.accel, s = $('motion');
+      if (![...s.options].some(o => o.value === v)) s.add(new Option('今の設定（' + Math.round(e.speed * 0.09) + '°/秒）', v));
+      s.value = v;
+    }
   }
+  $('appVer').textContent = st.app ? 'アプリ ' + st.app : '';
 }
+
+const RESETS = { brownout: '電圧の低下', glitch: '電源の乱れ', poweron: '電源が入った', panic: 'プログラムの異常',
+                 watchdog: 'プログラムの停止', software: '自分から再起動' };
+function rebootText(r) { return (RESETS[r.reset] || '理由は不明') + (r.moving ? '・サーボが動いている最中' : ''); }
 
 async function refresh() {
   try {
@@ -358,6 +400,7 @@ function renderAdjust() {
     '（保存済み: パン ' + sv.pan_min + '〜' + sv.pan_max + '°・チルト ' + sv.tilt_min + '〜' + sv.tilt_max + '°）';
   const calibrating = m.mode === 'calibrating';
   $('calBtn').disabled = calibrating;
+  $('calCancel').hidden = !calibrating;
   if (calibrating) $('calMsg').textContent = '位置合わせ中… ' + (m.message || '');
   else if (m.result) $('calMsg').textContent = m.result.ok
     ? '完了しました（' + m.result.points + ' 点・誤差 ' + m.result.rms_px + ' px・映像の遅れ ' + m.result.latency_ms + ' ms）。誤差は 3 px 以下が目安です。'
@@ -397,6 +440,26 @@ $('saveLimits').onclick = async () => {
   };
   try { await post('/api/servo-limits', body); $('limitMsg').textContent = '保存しました。続けて ② の位置合わせを行ってください。'; limits = null; refresh(); }
   catch (e) { $('limitMsg').textContent = '保存できません: ' + e.message; }
+};
+$('centerBtn').onclick = async () => {
+  $('aimLaser').checked = false;
+  $('pan').value = $('tilt').value = 90;
+  try { await post('/api/aim', { pan: 90, tilt: 90, laser: false, hold_s: 600 }); $('centerMsg').textContent = '90° で止めています（10 分たつと力を抜きます）'; }
+  catch (e) { $('centerMsg').textContent = '動かせません: ' + e.message; }
+};
+$('centerStop').onclick = async () => { await post('/api/aim/stop').catch(() => {}); $('centerMsg').textContent = ''; };
+$('calCancel').onclick = () => post('/api/calibrate/cancel').catch(() => {});
+$('findBtn').onclick = async () => {
+  $('findBtn').disabled = true; $('findMsg').textContent = '探しています…（10 秒ほど）';
+  try { const r = await post('/api/esp32/find'); $('findMsg').textContent = r.changed ? r.host + ' で見つかりました。つなぎ替えました' : r.host + ' で見つかりました'; refresh(); }
+  catch (e) { $('findMsg').textContent = e.message; }
+  $('findBtn').disabled = false;
+};
+$('motion').onchange = async () => {
+  const [speed, accel] = $('motion').value.split(',').map(Number);
+  $('motion').blur();
+  try { await post('/api/esp32/motion', { speed, accel }); $('motionMsg').textContent = '変えました（ESP32 に保存されます）'; }
+  catch (e) { $('motionMsg').textContent = '変えられません: ' + e.message; }
 };
 $('stopAim').onclick = async () => { $('aimLaser').checked = false; await post('/api/aim/stop').catch(() => {}); };
 $('calBtn').onclick = async () => {

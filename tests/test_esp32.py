@@ -162,6 +162,62 @@ def test_camera_stream_and_capture(fake_esp32):
         cam.close()
 
 
+def test_recovers_when_connection_breaks_midway():
+    """送っている途中で ESP32 が再起動しても、映像の受信は止まらずにつなぎ直す。"""
+    state = {"streams": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            if self.path == "/capture":  # 1000 バイトと言って 10 バイトで切れる
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                self.wfile.write(b"x" * 10)
+            else:
+                state["streams"] += 1
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                body = jpeg(80)
+                if state["streams"] == 1:  # 塊の途中で切れる
+                    self.wfile.write(f"{len(body):x}\r\n".encode() + body[:100])
+                else:
+                    self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(1.0)
+            self.close_connection = True
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    cam = esp32.Esp32Camera(CameraConfig(), Esp32Config(host="127.0.0.1", http_port=port, stream_port=port), timeout=5.0)
+    try:
+        frame = cam.read()  # 1 回目は途中で切れ、つなぎ直して届く
+        assert abs(int(frame.mean()) - 80) <= 2 and state["streams"] >= 2
+        cam.set_streaming(False)
+        with pytest.raises(RuntimeError, match="最後まで"):
+            cam.read()
+    finally:
+        cam.close()
+        srv.shutdown()
+
+
+def test_link_follows_new_host(udp_listener):
+    """IP アドレスが変わったら送り先を変え、閉じたあとに古い名前が残らない。"""
+    cfg = Esp32Config(host="127.0.0.2", udp_port=udp_listener.getsockname()[1], key="secret")
+    pt = esp32.Esp32PanTilt(ServoConfig(), cfg)
+    pt.link.set_host("127.0.0.1")
+    pt.move(90, 90)
+    assert latest(udp_listener).split()[3:6] == ["1500", "1500", "1"]
+    pt.close()
+    assert esp32._links == {} and cfg.host == "127.0.0.1"
+
+
 def test_status(fake_esp32):
     cfg, _ = fake_esp32
     link = esp32.Esp32Link(cfg)

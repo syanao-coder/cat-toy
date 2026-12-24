@@ -5,6 +5,7 @@ import time
 import types
 
 import numpy as np
+import pytest
 
 from cattoy import calibrate, hardware
 from cattoy.calibration import Calibration
@@ -85,3 +86,58 @@ def test_measure_latency():
     latency = calibrate.measure_latency(DelayedRoom(laser, pantilt), laser, 60, trials=3)
     assert 0.18 <= latency <= 0.32
     assert not laser.is_on
+
+
+class Visitor:
+    """seen 回目の確認から left 回目の手前まで、猫が映っている。映っている間に点灯していないかも見る。"""
+
+    def __init__(self, laser, seen, left):
+        self.laser, self.seen, self.left = laser, seen, left
+        self.n = 0
+        self.lit = 0
+
+    def __call__(self, frame):
+        self.n += 1
+        here = self.seen <= self.n < self.left
+        self.lit += here and self.laser.is_on
+        return "猫" if here else None
+
+
+@pytest.fixture
+def small_room(monkeypatch, tmp_path):
+    cfg = Config(base_dir=tmp_path)
+    cfg.servo.pan_min, cfg.servo.pan_max, cfg.servo.tilt_min, cfg.servo.tilt_max = 55, 125, 32, 75
+    cfg.calibration.grid, cfg.calibration.settle_s = 4, 0
+    laser, pantilt = hardware.MockLaser(cfg.laser), hardware.MockPanTilt(cfg.servo)
+    clock = types.SimpleNamespace(t=0.0)
+
+    def sleep(s):
+        clock.t += s
+
+    # 待ち時間が本当にかからないよう、時計ごと差し替える（呼ぶたびに少し進める）
+    def monotonic():
+        clock.t += 0.001
+        return clock.t
+
+    room = VirtualRoom(laser, pantilt)
+    room.read_with_time = lambda: (room.read(), monotonic())
+    monkeypatch.setattr(calibrate, "time", types.SimpleNamespace(sleep=sleep, monotonic=monotonic))
+    return cfg, room, laser, pantilt, clock
+
+
+def test_waits_while_cat_is_visible(small_room):
+    cfg, room, laser, pantilt, clock = small_room
+    messages = []
+    visitor = Visitor(laser, 12, 30)
+    cal = calibrate.calibrate_with(cfg, room, laser, pantilt, progress=messages.append, watch=visitor)
+    assert len(cal.points) == 16  # 待ったあと、残りの点もすべて測る
+    assert visitor.n > 30 and visitor.lit == 0
+    assert any("猫が映っているので" in m for m in messages)
+
+
+def test_gives_up_when_cat_stays(small_room):
+    cfg, room, laser, pantilt, clock = small_room
+    with pytest.raises(calibrate.CalibrationAborted, match="映り続けている"):
+        calibrate.calibrate_with(cfg, room, laser, pantilt, watch=Visitor(laser, 12, 10**9))
+    assert not laser.is_on and not pantilt.attached
+    assert not (cfg.base_dir / "calibration.json").exists()

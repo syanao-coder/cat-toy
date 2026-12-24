@@ -26,6 +26,7 @@ class Esp32Config:
     stream_port: int = 81  # 映像（MJPEG）
     udp_port: int = 4210  # サーボ・レーザーの指令
     key: str = ""  # ファームウェアの CATTOY_KEY と同じ文字列（空なら照合しない）
+    found_path: str = "esp32.json"  # LAN の中で見つけた ESP32 の場所の保存先（IP アドレスが変わっても続けるため）
 
 
 @dataclass

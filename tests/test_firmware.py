@@ -106,6 +106,14 @@ def test_upload_sends_key_md5_and_body(fake_esp32):
     assert headers["X-Cattoy-MD5"] == hashlib.md5(data).hexdigest()
 
 
+def test_set_motion(fake_esp32):
+    cfg, rec = fake_esp32
+    firmware.set_motion(cfg, 1600, 15000)
+    path, headers, body = rec["posts"][-1]
+    assert path == "/motion" and headers["X-Cattoy-Key"] == "secret"
+    assert urllib.parse.parse_qs(body.decode()) == {"speed": ["1600"], "accel": ["15000"]}
+
+
 def test_upload_reports_rejection(fake_esp32):
     cfg, rec = fake_esp32
     rec["reject"] = True

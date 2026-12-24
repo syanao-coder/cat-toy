@@ -137,6 +137,7 @@ pytest
 | `cattoy/calibration.py` | 画像座標 ⇔ サーボ角度の対応付け、レーザー点の検出 |
 | `cattoy/calibrate.py` | 自動キャリブレーションの手順と映像の遅れの測定 |
 | `cattoy/esp32.py` | ESP32 との通信（映像の受信、サーボ・レーザーの指令） |
+| `cattoy/discover.py` | IP アドレスが変わった ESP32 を LAN の中で探す |
 | `cattoy/firmware.py` | ESP32 の遠隔メンテナンス（ファームウェアの書き換え・再起動・Wi-Fi 設定） |
 | `cattoy/hardware.py` | カメラ・サーボ・レーザーの共通部分（Raspberry Pi 用とモックを含む） |
 | `cattoy/preview.py` / `webpage.py` | 操作画面とライブ映像 |
