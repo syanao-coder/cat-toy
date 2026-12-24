@@ -606,6 +606,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     with shared.lock:
                         shared.vision = mode
                     if mode == "off" and not viewing:
+                        shared.video_lost = False  # 映像を取りに行っていない間は「届かない」と言わない
                         camera.set_streaming(False)
                         stop.wait(0.5)
                         continue

@@ -212,6 +212,10 @@ def test_waits_and_recovers_when_video_is_lost(monkeypatch, tmp_path, status):
         assert wait_for(lambda: esp.reads >= 3)  # 試し続けている
         assert th.is_alive() and not errors
         assert get(base, "/api/status")["video_lost"] is True
+        with monkeypatch.context() as m:  # 映像を取りに行くのをやめたら、「届かない」の表示も消える
+            m.setattr("cattoy.preview.PreviewServer.has_viewers", lambda self: False)
+            assert wait_for(lambda: get(base, "/api/status")["video_lost"] is False)
+        assert wait_for(lambda: get(base, "/api/status")["video_lost"] is True)
         esp.st = {k: v for k, v in status.items() if k != "broken"}
         assert wait_for(lambda: get(base, "/api/status")["video_lost"] is False)
     finally:
