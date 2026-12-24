@@ -2,7 +2,9 @@
 # CUDA 12.8 で動かす。NAS の NVIDIA ドライバが CUDA 12.8 以上に対応していること
 # （nvidia-smi の右上の「CUDA Version」で確認できる）。
 # onnxruntime-gpu は 1.27 から CUDA 13 用になったので、pyproject.toml で 1.26 までに固定している。
-# ---- 検出モデル（COCO で学習済みの YOLO11n）を ONNX に書き出す。ビルドのときだけ使い、最終イメージには ONNX だけを入れる
+# ---- 検出モデル（COCO で学習済みの YOLO11s）を ONNX に書き出す。ビルドのときだけ使い、最終イメージには ONNX だけを入れる
+# 天井近くから見下ろすと人も猫も小さく映るので、映像（640x480）を縮めずに調べる。YOLO11n の 320 では、
+# ベッドで横になった人を 10 枚中 4 枚でしか見つけられなかった（YOLO11s の 640 は 8 枚）
 FROM python:3.12-slim AS model
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
@@ -10,7 +12,7 @@ RUN apt-get update \
 RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu \
  && pip install --no-cache-dir ultralytics onnx onnxslim
 WORKDIR /m
-RUN yolo export model=yolo11n.pt format=onnx imgsz=320 && test -s /m/yolo11n.onnx
+RUN yolo export model=yolo11s.pt format=onnx imgsz=640 && test -s /m/yolo11s.onnx
 
 # ---- 本体
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
@@ -35,8 +37,8 @@ RUN so=$(python -c 'import onnxruntime, os; print(os.path.join(os.path.dirname(o
  && test -f "$so" \
  && missing=$(ldd "$so" | grep 'not found' || true) \
  && if [ -n "$missing" ]; then echo "CUDA のライブラリが足りません（onnxruntime-gpu と CUDA の版が合っていない）:"; echo "$missing"; exit 1; fi
-COPY --from=model /m/yolo11n.onnx /app/models/yolo11n.onnx
-ENV CATTOY_BUNDLED_MODEL=/app/models/yolo11n.onnx
+COPY --from=model /m/yolo11s.onnx /app/models/yolo11s.onnx
+ENV CATTOY_BUNDLED_MODEL=/app/models/yolo11s.onnx
 
 # 設定・キャリブレーション・記録は /data に置く（NAS の共有フォルダをマウントする）。
 # 設定ファイルがなくても、環境変数（CATTOY_ESP32_HOST など）と既定値で動く
