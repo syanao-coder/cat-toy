@@ -45,3 +45,26 @@ def test_jump_resets_track():
     st = tr.state_at(0.5)
     assert st.center == pytest.approx((500, 400))
     assert st.visible_for == 0
+
+
+def test_reports_the_other_cat():
+    """追っていない猫の位置も知らせる。検出が途切れても、少しの間は覚えておく。"""
+    tr = CatTracker()
+    for k in range(5):
+        tr.update(k * 0.1, [det(100 + 5 * k, 100), det(400, 300)])
+    s = tr.state_at(0.4)
+    assert s.center[0] < 200 and s.others == (det(400, 300).box,)  # 同じ猫を二重に数えない
+    tr.update(0.5, [det(125, 100)])  # もう 1 匹が一瞬見えなくなった
+    assert tr.state_at(0.5).others == (det(400, 300).box,)
+    for k in range(6, 25):
+        tr.update(k * 0.1, [det(125, 100)])
+    assert tr.state_at(2.4).others == ()  # いなくなった
+
+
+def test_remembers_the_first_cat_when_switching():
+    """追う猫が替わっても、それまで追っていた猫はまだそこにいるものとして避ける。"""
+    tr = CatTracker()
+    tr.update(0.0, [det(100, 100)])
+    tr.update(0.1, [det(500, 400)])
+    s = tr.state_at(0.1)
+    assert s.center == (500, 400) and s.others == (det(100, 100).box,)

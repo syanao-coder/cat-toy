@@ -199,8 +199,10 @@ class PlayBehavior:
     def _in_keepout(self, p: Point, cat: CatState) -> bool:
         # 映像が遅れて届く分、猫の位置は先読み（外挿）しているが、その誤差を見込んで広げる
         m = self.cfg.keepout_margin * self.size + 0.5 * cat.speed * self.latency_s
-        x1, y1, x2, y2 = cat.box
-        return x1 - m <= p[0] <= x2 + m and y1 - m <= p[1] <= y2 + m
+        if point_in_rect(p, expand_rect(cat.box, m)):
+            return True
+        # 追っていない猫は速さが分からないので、その分広めに避ける
+        return any(point_in_rect(p, expand_rect(b, 2 * self.cfg.keepout_margin * max(b[2] - b[0], b[3] - b[1]))) for b in cat.others)
 
     def _in_no_go(self, p: Point) -> bool:
         return any(point_in_rect(p, z) for z in self.no_go)
@@ -255,7 +257,8 @@ class PlayBehavior:
             return best
         # どこも猫に近い（狭い領域いっぱいに猫がいる）: 禁止エリアの外で、猫から最も遠い頂点
         corners = [v for v in self.area if not self._in_no_go(v)] or self.area
-        return max(corners, key=lambda v: dist(v, cat.center))
+        cats = [cat.center, *(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for b in cat.others)]
+        return max(corners, key=lambda v: min(dist(v, c) for c in cats))
 
     def _begin(self, move: Move, now: float, cat: CatState, duration: float | None = None) -> None:
         cfg = self.cfg
