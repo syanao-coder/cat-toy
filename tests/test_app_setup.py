@@ -93,7 +93,7 @@ def test_first_setup_from_web(running, tmp_path):
 
     # ② 位置合わせ
     post(base, "/api/calibrate")
-    for _ in range(200):
+    for _ in range(600):  # PC が混んでいると時間がかかる
         st = get(base, "/api/status")
         if st["maintenance"]["mode"] is None and st["maintenance"]["result"]:
             break
@@ -110,7 +110,7 @@ def test_calibration_failure_keeps_running(running, monkeypatch):
     cfg.servo.pan_min, cfg.servo.pan_max = 0, 5  # 映らない方向だけを測らせる
     cfg.servo.tilt_min, cfg.servo.tilt_max = 0, 5
     post(base, "/api/calibrate")
-    for _ in range(200):
+    for _ in range(600):  # PC が混んでいると時間がかかる
         st = get(base, "/api/status")
         if st["maintenance"]["mode"] is None and st["maintenance"]["result"]:
             break
@@ -194,12 +194,126 @@ def test_keeps_running_while_esp32_camera_is_down(monkeypatch, tmp_path):
     assert not th.is_alive() and not errors
 
 
+def wait_for(cond, timeout=6.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
 @pytest.mark.parametrize("status", [{"fw": "0.3.0", "broken": True}, {"fw": "0.4.0", "camera": 1, "broken": True}])
-def test_still_stops_when_video_is_lost_for_other_reasons(monkeypatch, tmp_path, status):
-    """カメラは動いているはずなのに映像が来ないときは、今までどおり止まる（コンテナが再起動してやり直す）。"""
-    _, _, th, stop, errors = start_with(monkeypatch, tmp_path, **status)
+def test_waits_and_recovers_when_video_is_lost(monkeypatch, tmp_path, status):
+    """映像が来なくてもアプリは止まらず、戻ってきたら続ける（操作画面から原因を見て直せるように）。"""
+    monkeypatch.setattr(app, "VIDEO_RETRY_S", 0.1)
+    esp, base, th, stop, errors = start_with(monkeypatch, tmp_path, **status)
     try:
-        th.join(timeout=5)
-        assert not th.is_alive() and errors
+        assert wait_for(lambda: esp.reads >= 3)  # 試し続けている
+        assert th.is_alive() and not errors
+        assert get(base, "/api/status")["video_lost"] is True
+        with monkeypatch.context() as m:  # 映像を取りに行くのをやめたら、「届かない」の表示も消える
+            m.setattr("cattoy.preview.PreviewServer.has_viewers", lambda self: False)
+            assert wait_for(lambda: get(base, "/api/status")["video_lost"] is False)
+        assert wait_for(lambda: get(base, "/api/status")["video_lost"] is True)
+        esp.st = {k: v for k, v in status.items() if k != "broken"}
+        assert wait_for(lambda: get(base, "/api/status")["video_lost"] is False)
     finally:
         stop.set()
+        th.join(timeout=5)
+    assert not th.is_alive() and not errors
+
+
+def test_records_esp32_reboots(monkeypatch, tmp_path):
+    """ひとりでに再起動したら、理由と、サーボが動いていたかを操作画面に出す。"""
+    esp, base, th, stop, errors = start_with(monkeypatch, tmp_path, fw="0.5.0", camera=1, boots=7, uptime_s=500, reset="poweron")
+    try:
+        time.sleep(1.3)
+        assert get(base, "/api/status")["esp32_reboots"] == []  # 動き始めたときに読んだ分は数えない
+        esp.st = {"fw": "0.5.0", "camera": 1, "boots": 8, "uptime_s": 900, "reset": "brownout", "last": {"known": 1, "moving": 1}}
+        assert wait_for(lambda: get(base, "/api/status")["esp32_reboots"])
+        (r,) = get(base, "/api/status")["esp32_reboots"]
+        assert (r["reset"], r["moving"]) == ("brownout", True)
+        time.sleep(1.3)
+        assert len(get(base, "/api/status")["esp32_reboots"]) == 1  # 同じ再起動を 2 回数えない
+    finally:
+        stop.set()
+        th.join(timeout=5)
+
+
+def test_rebooted_with_old_firmware():
+    """起動の回数を返さない版（0.4.x まで）では、起動からの時間が戻ったことで分かる。"""
+    assert app.rebooted({"uptime_s": 100}, {"uptime_s": 3})
+    assert not app.rebooted({"uptime_s": 100}, {"uptime_s": 101})
+    assert not app.rebooted({"boots": 3, "uptime_s": 100}, {"boots": 3, "uptime_s": 101})
+    assert app.reset_text({"reset": "", "moving": False}) == "理由は不明"
+
+
+def test_finds_esp32_after_ip_change(monkeypatch, tmp_path):
+    """IP アドレスが変わったら操作画面から探してつなぎ替え、次に起動したときも覚えている。"""
+    from cattoy import discover
+
+    found = [{"host": "192.0.2.43", "mac": "9A:C3:77:00:00:01", "fw": "0.5.0", "cmd_count": 1}]
+    monkeypatch.setattr(discover, "scan", lambda near, port=80: list(found))
+    cfg = Config(base_dir=tmp_path)
+    cfg.esp32.host = "192.0.2.232"
+    laser, pantilt = hardware.MockLaser(cfg.laser), hardware.MockPanTilt(cfg.servo)
+
+    class Link(Esp32WithoutCamera):
+        def status(self):  # 正しい場所につなぎ替えるまで返事がない
+            return {"fw": "0.5.0", "camera": 1, "mac": "9A:C3:77:00:00:01"} if cfg.esp32.host == "192.0.2.43" else None
+
+        def set_host(self, host):
+            cfg.esp32.host = host
+
+    pantilt.link = link = Link(VirtualRoom(laser, pantilt))
+    monkeypatch.setattr(app, "make_laser", lambda *a: laser)
+    monkeypatch.setattr(app, "make_pantilt", lambda *a: pantilt)
+    monkeypatch.setattr(app, "make_camera", lambda *a: link)
+    monkeypatch.setattr("cattoy.detector.YoloOnnxDetector", NoCat)
+    port, stop = free_port(), threading.Event()
+    th = threading.Thread(target=app.run, args=(cfg, port, stop), daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        def online():
+            try:
+                return get(base, "/api/status")["esp32"]
+            except OSError:
+                return None
+        assert wait_for(online) and get(base, "/api/status")["esp32"]["online"] is False
+        assert post(base, "/api/esp32/find") == {"ok": True, "host": "192.0.2.43", "changed": True}
+        assert get(base, "/api/status")["esp32"]["online"] is True
+        found.clear()
+        with pytest.raises(urllib.error.HTTPError) as e:  # 見つからなければ、そう伝える
+            post(base, "/api/esp32/find")
+        assert e.value.code == 502
+    finally:
+        stop.set()
+        th.join(timeout=5)
+    path = tmp_path / "esp32.json"
+    assert discover.HostBook(path, "192.0.2.232").host == "192.0.2.43"
+    assert discover.HostBook(path, "192.0.2.99").host == "192.0.2.99"  # 設定を書き換えたら、そちらに従う
+    assert discover.HostBook(path, "192.0.2.99").device  # 機器の見分けは残る
+
+
+def test_hold_position_for_assembly(running, monkeypatch):
+    """組み立て用: 90° に向けて、頼んだ時間だけ止めておく。"""
+    cfg, base, laser, pantilt = running
+    post(base, "/api/aim", {"pan": 90, "tilt": 90, "laser": False, "hold_s": 1.5})
+    assert (pantilt.pan, pantilt.tilt) == (90, 90) and pantilt.attached and not laser.is_on
+    time.sleep(0.8)
+    assert pantilt.attached
+    assert wait_for(lambda: not pantilt.attached, 3)  # 時間がたったら力を抜く
+
+
+def test_cancel_calibration(running, monkeypatch):
+    cfg, base, laser, pantilt = running
+    monkeypatch.setattr(calibrate, "time", types.SimpleNamespace(sleep=lambda s: time.sleep(min(s, 0.05)), monotonic=time.monotonic))
+    post(base, "/api/calibrate")
+    assert wait_for(lambda: "測" in get(base, "/api/status")["maintenance"]["message"], 20)  # 測り始めてから中止する
+    post(base, "/api/calibrate/cancel")
+    assert wait_for(lambda: get(base, "/api/status")["maintenance"]["result"], 20)
+    result = get(base, "/api/status")["maintenance"]["result"]
+    assert result["ok"] is False and "中止" in result["error"]
+    assert not laser.is_on

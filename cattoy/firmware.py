@@ -85,6 +85,12 @@ def reboot(cfg: Esp32Config) -> None:
     _post(cfg, "/reboot", b"", {}, 10.0)
 
 
+def set_motion(cfg: Esp32Config, speed: int, accel: int) -> None:
+    """サーボの速さ（us/秒）と加速度（us/秒^2）を変えて、ESP32 に保存する（ファームウェア 0.5.0 から）。"""
+    body = urllib.parse.urlencode({"speed": int(speed), "accel": int(accel)}).encode()
+    _post(cfg, "/motion", body, {"Content-Type": "application/x-www-form-urlencoded"}, 10.0)
+
+
 def set_wifi(cfg: Esp32Config, ssid: str, password: str) -> str:
     body = urllib.parse.urlencode({"ssid": ssid, "pass": password}).encode()
     return _post(cfg, "/wifi", body, {"Content-Type": "application/x-www-form-urlencoded"}, 10.0)

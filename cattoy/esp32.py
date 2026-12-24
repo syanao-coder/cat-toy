@@ -10,6 +10,7 @@ NAS 側はこのため、状態が変わらなくても 0.1 秒ごとに同じ�
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import socket
@@ -25,6 +26,8 @@ from .hardware import Camera, Laser, PanTilt
 log = logging.getLogger(__name__)
 
 KEEPALIVE_S = 0.1
+# 通信の途中で ESP32 が再起動すると、OSError のほかに HTTPException（受信の途中で切れた）にもなる
+NET_ERRORS = (OSError, http.client.HTTPException)
 
 
 # ====================================================================== 指令（UDP）
@@ -38,6 +41,7 @@ class Esp32Link:
             raise ValueError("config.toml の [esp32] host に ESP32 の IP アドレスを書いてください")
         self.cfg = cfg
         self.addr = (cfg.host, cfg.udp_port)
+        self.key = self.addr  # 一覧での名前（あとで場所が変わっても、これは変えない）
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._lock = threading.Lock()
         self.pan_us = 1500
@@ -61,6 +65,12 @@ class Esp32Link:
                 setattr(self, k, v)
             self._send_locked()
 
+    def set_host(self, host: str) -> None:
+        """ESP32 の IP アドレスが変わったとき、送り先を変える。"""
+        with self._lock:
+            self.cfg.host = host
+            self.addr = (host, self.cfg.udp_port)
+
     def _send_locked(self) -> None:
         self._seq = (self._seq + 1) % 1_000_000_000
         try:
@@ -81,7 +91,7 @@ class Esp32Link:
         try:
             with urllib.request.urlopen(url, timeout=timeout) as r:
                 return json.loads(r.read().decode())
-        except (OSError, ValueError):
+        except (*NET_ERRORS, ValueError):
             return None
 
     def close(self) -> None:
@@ -113,7 +123,7 @@ def release_link(link: Esp32Link) -> None:
     with _links_lock:
         link._users -= 1
         if link._users <= 0:
-            _links.pop((link.cfg.host, link.cfg.udp_port), None)
+            _links.pop(link.key, None)
             link.close()
 
 
@@ -201,8 +211,7 @@ class Esp32Camera(Camera):
         self.cfg = cfg
         self.size = (cfg.width, cfg.height)
         self.timeout = timeout
-        self.stream_url = f"http://{esp32.host}:{esp32.stream_port}/stream"
-        self.capture_url = f"http://{esp32.host}:{esp32.http_port}/capture"
+        self.esp32 = esp32
         self._cond = threading.Condition()
         self._jpeg: bytes | None = None
         self._jpeg_t = 0.0
@@ -212,6 +221,15 @@ class Esp32Camera(Camera):
         self._closed = False
         self._thread: threading.Thread | None = None
         self.set_streaming(True)
+
+    # 場所は途中で変わることがあるので、使うたびに作る
+    @property
+    def stream_url(self) -> str:
+        return f"http://{self.esp32.host}:{self.esp32.stream_port}/stream"
+
+    @property
+    def capture_url(self) -> str:
+        return f"http://{self.esp32.host}:{self.esp32.http_port}/capture"
 
     # --- 連続取得 ---
 
@@ -241,7 +259,8 @@ class Esp32Camera(Camera):
                             break
                         for jpeg in parser.feed(chunk):
                             self._put(jpeg)
-            except OSError as e:
+                time.sleep(0.2)  # 相手がすぐ切るとき、休みなくつなぎ直し続けないように
+            except NET_ERRORS as e:
                 if not self._closed and self._streaming:
                     log.warning("ESP32 の映像を受信できません: %s（2 秒後に再接続）", e)
                     time.sleep(2.0)
@@ -264,8 +283,11 @@ class Esp32Camera(Camera):
                 jpeg, t = self._jpeg, self._jpeg_t
                 self._read_id = self._jpeg_id
         else:
-            with urllib.request.urlopen(self.capture_url, timeout=self.timeout) as r:
-                jpeg = r.read()
+            try:
+                with urllib.request.urlopen(self.capture_url, timeout=self.timeout) as r:
+                    jpeg = r.read()
+            except http.client.HTTPException as e:
+                raise RuntimeError(f"ESP32 の画像を最後まで受け取れませんでした: {e!r}") from e
             t = time.monotonic()
         return self._decode(jpeg), t
 

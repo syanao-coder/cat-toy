@@ -185,3 +185,49 @@ def test_web_api_saves_no_go_zones(sim):
         post([[0, 0, 3, 3]])
     assert e.value.code == 400
     th.join(timeout=6.0)
+
+
+def test_laser_goes_off_when_video_stalls(sim, monkeypatch):
+    """遊んでいる最中に映像が途切れたら、猫を見失ったと判断する前でも消灯する。"""
+    cfg, rec = sim
+    cfg.play.lost_timeout_s = 30.0  # 追跡はずっと続いているとみなす
+    monkeypatch.setattr(app, "VIDEO_STALE_S", 0.4)
+    stalled_at = []
+
+    class RecordingLaser(hardware.MockLaser):  # ほかのテストのアプリがまだ動いていても混ざらないよう、専用に記録する
+        log = []
+
+        def set(self, on):
+            super().set(on)
+            self.log.append((time.monotonic(), self.is_on))
+
+    monkeypatch.setattr(app, "make_laser", lambda c, *a: RecordingLaser(c))
+
+    class StallingCamera(FakeCamera):
+        def read(self):
+            if time.monotonic() - self.t0 > 2.0:
+                stalled_at.append(time.monotonic())
+                time.sleep(1.5)
+                raise StopSim
+            return super().read()
+
+    monkeypatch.setattr(app, "make_camera", lambda *a: StallingCamera(99))
+    with pytest.raises(StopSim):
+        app.run(cfg)
+    log, t = RecordingLaser.log, stalled_at[0]
+    assert any(on for at, on in log if at < t), "途切れる前に点灯していない（確かめになっていない）"
+    after = [on for at, on in log if at > t + 0.5]
+    assert len(after) > 20 and not any(after), "映像が途切れても点灯し続けた"
+
+
+def test_local_camera_failure_still_stops(sim, monkeypatch):
+    """つないであるカメラの故障は、今までどおり止まって再起動に任せる。"""
+    cfg, rec = sim
+
+    class Broken(FakeCamera):
+        def read(self):
+            raise RuntimeError("カメラから画像を取得できません")
+
+    monkeypatch.setattr(app, "make_camera", lambda *a: Broken(99))
+    with pytest.raises(RuntimeError, match="カメラから"):
+        app.run(cfg)

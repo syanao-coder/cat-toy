@@ -42,5 +42,8 @@ ENV CATTOY_BUNDLED_MODEL=/app/models/yolo11n.onnx
 # 設定ファイルがなくても、環境変数（CATTOY_ESP32_HOST など）と既定値で動く
 WORKDIR /data
 EXPOSE 8080
+# 操作画面のいちばん下に出す版（どのイメージで動いているか分かるように）。変わるたびに作り直しにならないよう、最後に置く
+ARG CATTOY_BUILD=
+ENV CATTOY_BUILD=$CATTOY_BUILD
 ENTRYPOINT ["cattoy", "--config", "/data/config.toml"]
 CMD ["run"]

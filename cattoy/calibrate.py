@@ -20,6 +20,13 @@ from .hardware import Camera, Laser, PanTilt, make_camera, make_laser, make_pant
 
 log = logging.getLogger(__name__)
 
+CLEAR_HOLD_S = 3.0  # 猫や人が見えなくなってから、この秒数たったら再開する
+CLEAR_TIMEOUT_S = 120.0  # 猫や人がこれだけ映り続けたら、位置合わせをやめる
+
+
+class CalibrationAborted(RuntimeError):
+    """位置合わせを途中でやめた（中止のボタン・猫や人が映り続けた・ESP32 が再起動した）。"""
+
 
 def run_calibration(cfg: Config, web_port: int | None = None) -> Calibration:
     """コマンド（cattoy calibrate）から実行する。機器をつないで測り、終わったら閉じる。"""
@@ -48,10 +55,20 @@ def calibrate_with(
     pantilt: PanTilt,
     progress: Callable[[str], None] | None = None,
     on_frame: Callable[[np.ndarray], None] | None = None,
+    watch: Callable[[np.ndarray], str | None] | None = None,
 ) -> Calibration:
-    """つながっている機器で測って calibration.json に保存する（操作画面からも使う）。"""
+    """つながっている機器で測って calibration.json に保存する（操作画面からも使う）。
+
+    watch: 消灯中の画像を渡すと、レーザーを点けてはいけない理由（"猫" など）を返す関数。いなくなるまで待つ。
+           続けられないときは CalibrationAborted を送出する。
+    """
     c, s = cfg.calibration, cfg.servo
     report = progress or (lambda msg: None)
+
+    def clear_frame() -> np.ndarray:
+        """猫や人が映っていない、消灯中の画像を撮る。"""
+        return wait_until_clear(camera, watch, report)
+
     try:
         laser.off()
         camera.set_streaming(True)
@@ -59,8 +76,9 @@ def calibrate_with(
         points: list[tuple[float, float, float, float]] = []
         pantilt.move(*angles[len(angles) // 2])
         time.sleep(1.0)
+        clear_frame()
         report("映像の遅れを測っています")
-        latency = measure_latency(camera, laser, c.min_dot_intensity)
+        latency = measure_latency(camera, laser, c.min_dot_intensity, clear=clear_frame)
         log.info("映像の遅れ: %.0f ms", latency * 1000)
         settle = max(c.settle_s, latency + 0.2)  # 遅れがあると、前の点灯が次の「消灯」画像に写り込むため
         last_frame = camera.read_fresh()
@@ -68,7 +86,7 @@ def calibrate_with(
             report(f"測定中 {i}/{len(angles)}（見つかった点 {len(points)}）")
             pantilt.move(pan, tilt)
             time.sleep(settle)
-            off = camera.read_fresh().copy()
+            off = clear_frame()
             laser.on()
             time.sleep(max(0.15, latency + 0.1))
             on = camera.read_fresh().copy()
@@ -107,7 +125,36 @@ def calibrate_with(
         pantilt.release()
 
 
-def measure_latency(camera, laser, min_intensity: int, trials: int = 5, timeout: float = 3.0) -> float:
+def wait_until_clear(
+    camera: Camera, watch: Callable[[np.ndarray], str | None] | None, report: Callable[[str], None]
+) -> np.ndarray:
+    """今の画像を返す。猫や人が映っていたら、いなくなって CLEAR_HOLD_S たつまで待つ（消灯中に呼ぶこと）。"""
+    frame = camera.read_fresh().copy()
+    if watch is None:
+        return frame
+    found = watch(frame)
+    if not found:
+        return frame
+    log.info("位置合わせ: %sが映っているので待ちます", found)
+    start = seen = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if found:
+            seen = now
+        elif now - seen >= CLEAR_HOLD_S:
+            return frame
+        if now - start > CLEAR_TIMEOUT_S:
+            raise CalibrationAborted("猫や人が映り続けているので、中止しました。いないときにやり直してください")
+        report(f"{found}が映っているので、待っています" if found else "まもなく再開します")
+        time.sleep(0.3)
+        frame = camera.read_fresh().copy()
+        found = watch(frame)
+
+
+def measure_latency(
+    camera, laser, min_intensity: int, trials: int = 5, timeout: float = 3.0,
+    clear: Callable[[], np.ndarray] | None = None,
+) -> float:
     """レーザーを点けてから、その光がカメラ画像に写るまでの時間（中央値）を測る。
 
     映像がネットワーク経由で届く分の遅れを、追跡の先読みに使う。点が見つからなければ 0。
@@ -116,7 +163,7 @@ def measure_latency(camera, laser, min_intensity: int, trials: int = 5, timeout:
     for _ in range(trials):
         laser.off()
         time.sleep(0.5)
-        off = camera.read_fresh().copy()
+        off = clear() if clear is not None else camera.read_fresh().copy()
         t0 = time.monotonic()
         laser.on()
         while time.monotonic() - t0 < timeout:

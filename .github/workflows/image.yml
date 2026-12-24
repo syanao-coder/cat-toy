@@ -65,12 +65,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: name
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "build=$(TZ=Asia/Tokyo date +%F) ${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile.${{ matrix.variant }}
           push: ${{ github.event_name != 'pull_request' }}
+          build-args: CATTOY_BUILD=${{ steps.name.outputs.build }}
           tags: |
             ${{ steps.name.outputs.image }}:${{ matrix.variant }}
             ${{ steps.name.outputs.image }}:${{ matrix.variant }}-${{ github.sha }}
