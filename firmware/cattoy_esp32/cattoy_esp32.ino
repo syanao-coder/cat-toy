@@ -10,6 +10,7 @@
 //   :80/update  POST   新しいファームウェア（.bin）を書き込んで再起動する（ヘッダー X-Cattoy-Key が必要）
 //   :80/reboot  POST   再起動する
 //   :80/wifi    POST   Wi-Fi の SSID・パスワードを変えて再起動する（ssid=...&pass=...）
+//   :80/motion  POST   サーボの動かし方を変えて保存する（speed=<us/秒>&accel=<us/秒^2>。小さいほど静かでゆっくり）
 //   ArduinoOTA         Arduino IDE の「ネットワークポート」から直接書き込むこともできる
 //   新しいファームウェアが起動に失敗したら（1 分以内にネットワークにつながらない・3 回起動しても確定できない）、自動で前の版に戻る。
 //   Wi-Fi に 3 分つながらなければ、設定用のアクセスポイント「cattoy-setup」を出す。
@@ -20,6 +21,10 @@
 //
 // 安全装置: 指令が 0.3 秒届かなければレーザーを消し、3 秒届かなければサーボを止める。
 //           Wi-Fi が切れても NAS のプログラムが止まっても、書き換え中も、レーザーが点いたままにはならない。
+//
+// サーボ: 指示された角度へ、速さと加速度を抑えて近づける（servo_motion.h）。電流の山と音を抑えるため。
+//         動かし始めるときは、2 つのサーボの動き出しをずらす。
+// 再起動の記録: 前回の再起動の理由（電圧の低下・電源の瞬断・暴走など）と、直前にサーボが動いていたかを /status に出す。
 //
 // 対象ボード: ESP32-S3-WROOM-1 N16R8 のカメラ付きボード（Freenove ESP32-S3-WROOM CAM 互換の配置）
 // 必要なもの: Arduino IDE ＋ esp32 ボードパッケージ 3.x（書き込み方法は firmware/README.md）
@@ -36,9 +41,10 @@
 #include "esp_http_server.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "servo_motion.h"
 #include "secrets.h"  // secrets.example.h をコピーして作る（Wi-Fi の SSID・パスワードなど）
 
-#define FW_VERSION "0.4.0"
+#define FW_VERSION "0.5.0"
 
 // NAS が書き込む前に「このリポジトリのファームウェアか」「版とビルド日時」を確かめるための目印。消さないこと。
 // （目印のないファームウェアには遠隔更新や自動の巻き戻しが入っておらず、書き込むと設置したまま戻せなくなるため）
@@ -90,6 +96,16 @@ extern "C" const char CATTOY_FW_TAG[] = "CATTOY_FW|" FW_VERSION "|" __DATE__ " "
 #define PULSE_MIN_US 500
 #define PULSE_MAX_US 2500
 
+#define SERVO_STEP_MS 20          // サーボのパルスは 20 ms ごとなので、途中の角度もこの間隔で進める
+#define SERVO_SPEED_US 4000       // 最高の速さ（us/秒）。4000 = 毎秒 360°
+#define SERVO_ACCEL_US 60000      // 加速度（us/秒^2）
+#define SERVO_SPEED_MIN 300
+#define SERVO_SPEED_MAX 20000
+#define SERVO_ACCEL_MIN 3000
+#define SERVO_ACCEL_MAX 1000000
+#define SERVO_STAGGER_MS 250      // パルスを出し始めるとき、パンからチルトまでの間（動き出しの電流を重ねない）
+#define SERVO_SETTLE_MS 700       // パルスを出し始めてからこの間は、向きが定まらないのでレーザーを点けない
+
 #define UDP_PORT 4210
 #define LASER_TIMEOUT_MS 300
 #define SERVO_TIMEOUT_MS 3000
@@ -103,6 +119,7 @@ extern "C" const char CATTOY_FW_TAG[] = "CATTOY_FW|" FW_VERSION "|" __DATE__ " "
 #define SETUP_AP_TIMEOUT_MS (10UL * 60 * 1000)     // 設定されなければ再起動して、もう一度つなぎに行く
 #define CAMERA_TRIES 3                             // 起動のとき、カメラの初期化を試す回数
 #define CAMERA_RETRY_MS (10UL * 60 * 1000)         // カメラなしで動いているとき、再起動して試し直すまでの時間
+#define CAMERA_FAIL_LIMIT 5                        // 動いていたカメラが続けてこれだけ失敗したら、再起動して直す（1 回の失敗に約 4 秒かかる）
 
 #ifndef CATTOY_KEY
 #define CATTOY_KEY ""
@@ -118,8 +135,11 @@ static httpd_handle_t streamHttpd = NULL;
 
 static volatile bool laserOn = false;
 static volatile bool servoOn = false;
-static volatile int panUs = 1500;
-static volatile int tiltUs = 1500;
+static ServoAxis panAxis, tiltAxis;           // 今のパルス幅と目標
+static bool panAttached = false, tiltAttached = false;
+static unsigned long servoOnAt = 0;
+static float servoSpeed = SERVO_SPEED_US, servoAccel = SERVO_ACCEL_US;
+static volatile int cameraFails = 0;          // カメラが続けて失敗した回数
 static volatile unsigned long lastCmdMs = 0;
 static volatile unsigned long lastSeq = 0;
 static volatile unsigned long cmdCount = 0;
@@ -134,6 +154,85 @@ static bool wired = false;                   // 有線 LAN（W5500）でつな�
 static bool cameraOk = false;                // 起動のとき、カメラの初期化ができた
 static Preferences prefs;
 static String wifiSsid, wifiPass;
+
+// ---------------------------------------------------------------- 再起動の記録
+// 再起動しても（電源が完全に切れない限り）消えないメモリに、直前の様子を書いておく
+struct LastState {
+  uint32_t magic, uptimeS;
+  int32_t pan, tilt;
+  uint32_t flags;  // 下の F_…
+  uint32_t sum;
+};
+#define LAST_MAGIC 0xCA770500UL
+#define F_SERVO 1     // サーボにパルスを出していた
+#define F_MOVING 2    // サーボが動いていた
+#define F_LASER 4     // レーザーを点けていた
+#define F_PLANNED 8   // 自分から再起動した（書き換え・操作画面からの再起動など）
+#define F_KNOWN 16    // サーボの向きが分かっていた
+RTC_NOINIT_ATTR static LastState rtcState;
+static LastState lastState = {};  // 起動したときに読み取った、再起動する直前の様子（magic が 0 なら残っていなかった）
+static esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
+static uint32_t bootCount = 0, brownoutCount = 0, crashCount = 0, powerOnCount = 0;
+
+static uint32_t lastSum(const LastState &s) { return s.magic ^ (s.uptimeS * 31) ^ (uint32_t)(s.pan * 131) ^ (uint32_t)(s.tilt * 8191) ^ (s.flags << 24) ^ 0x5A5A5A5AUL; }
+
+static void saveLastState(bool planned) {
+  LastState s;
+  s.magic = LAST_MAGIC;
+  s.uptimeS = millis() / 1000;
+  s.pan = lroundf(panAxis.pos);
+  s.tilt = lroundf(tiltAxis.pos);
+  s.flags = (servoOn ? F_SERVO : 0) | (servoOn && (panAxis.moving() || tiltAxis.moving()) ? F_MOVING : 0) | (laserOn ? F_LASER : 0) |
+            (planned ? F_PLANNED : 0) | (panAxis.known && tiltAxis.known ? F_KNOWN : 0);
+  s.sum = lastSum(s);
+  rtcState = s;
+}
+
+static const char *resetName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "poweron";    // 電源が入った（コネクタの接触不良による瞬断もここ）
+    case ESP_RST_BROWNOUT: return "brownout";  // 電圧が下がった
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_EXT: return "external";
+    case ESP_RST_USB: return "usb";
+    case ESP_RST_PWR_GLITCH: return "glitch";  // 電源の瞬間的な乱れ
+    default: return "other";
+  }
+}
+
+static uint32_t countUp(const char *key, bool add) {
+  uint32_t n = prefs.getUInt(key, 0) + (add ? 1 : 0);
+  if (add) prefs.putUInt(key, n);
+  return n;
+}
+
+// 起動の最初に 1 回だけ呼ぶ
+static void recordReset() {
+  resetReason = esp_reset_reason();
+  if (rtcState.magic == LAST_MAGIC && rtcState.sum == lastSum(rtcState)) lastState = rtcState;
+  rtcState.magic = 0;
+  String name = resetName(resetReason);
+  bootCount = countUp("n_boot", true);
+  brownoutCount = countUp("n_brown", name == "brownout" || name == "glitch");
+  crashCount = countUp("n_crash", name == "panic" || name == "watchdog");
+  powerOnCount = countUp("n_power", name == "poweron");
+  if (lastState.magic && (lastState.flags & F_KNOWN)) {  // サーボは再起動の間も動かないので、最後の角度から動き出せる
+    panAxis.pos = constrain(lastState.pan, PULSE_MIN_US, PULSE_MAX_US);
+    tiltAxis.pos = constrain(lastState.tilt, PULSE_MIN_US, PULSE_MAX_US);
+    panAxis.known = tiltAxis.known = true;
+  }
+  Serial.printf("起動 %lu 回目。再起動の理由: %s%s\n", (unsigned long)bootCount, name.c_str(),
+                lastState.magic && (lastState.flags & F_MOVING) ? "（直前にサーボが動いていた）" : "");
+}
+
+static void restartNow() {
+  saveLastState(true);
+  ESP.restart();
+}
 
 // ---------------------------------------------------------------- ネットワーク（有線か Wi-Fi か）
 static bool netConnected() { return wired ? ETH.linkUp() && ETH.hasIP() : WiFi.status() == WL_CONNECTED; }
@@ -151,19 +250,38 @@ static void setLaser(bool on) {
   digitalWrite(LASER_PIN, on ? HIGH : LOW);
 }
 
+// 目標を受け取るだけ。実際のパルスは stepServos() が少しずつ近づける
 static void setServos(bool on, int pan, int tilt) {
-  pan = constrain(pan, PULSE_MIN_US, PULSE_MAX_US);
-  tilt = constrain(tilt, PULSE_MIN_US, PULSE_MAX_US);
-  if (on) {
-    if (!servoOn || pan != panUs) ledcWrite(PAN_PIN, pulseToDuty(pan));
-    if (!servoOn || tilt != tiltUs) ledcWrite(TILT_PIN, pulseToDuty(tilt));
-  } else if (servoOn) {
+  panAxis.target = constrain(pan, PULSE_MIN_US, PULSE_MAX_US);
+  tiltAxis.target = constrain(tilt, PULSE_MIN_US, PULSE_MAX_US);
+  if (on && !servoOn) {
+    servoOnAt = millis();
+  } else if (!on && servoOn) {
     ledcWrite(PAN_PIN, 0);  // パルスを止めると保持をやめる（静止中のジッタ音・発熱を防ぐ）
     ledcWrite(TILT_PIN, 0);
+    panAttached = tiltAttached = false;
+    panAxis.vel = tiltAxis.vel = 0;
   }
   servoOn = on;
-  panUs = pan;
-  tiltUs = tilt;
+}
+
+static void stepAxis(ServoAxis &axis, bool &attached, int pin, float dt) {
+  int before = lroundf(axis.pos);
+  if (!attached) axis.start();
+  else axis.step(dt, servoSpeed, servoAccel);
+  int now = lroundf(axis.pos);
+  if (!attached || now != before) ledcWrite(pin, pulseToDuty(now));
+  attached = true;
+}
+
+static void stepServos() {
+  static unsigned long steppedAt = 0;
+  unsigned long now = millis();
+  if (!servoOn || now - steppedAt < SERVO_STEP_MS) return;
+  float dt = fminf(now - steppedAt, 3 * SERVO_STEP_MS) / 1000.0f;  // 処理が遅れても、一度に大きく動かさない
+  steppedAt = now;
+  stepAxis(panAxis, panAttached, PAN_PIN, dt);
+  if (tiltAttached || now - servoOnAt >= SERVO_STAGGER_MS) stepAxis(tiltAxis, tiltAttached, TILT_PIN, dt);
 }
 
 static void setLed(uint8_t r, uint8_t g, uint8_t b) {
@@ -174,7 +292,7 @@ static void setLed(uint8_t r, uint8_t g, uint8_t b) {
 static void enterSafeState() {
   updating = true;
   setLaser(false);
-  setServos(false, panUs, tiltUs);
+  setServos(false, panAxis.target, tiltAxis.target);
 }
 
 // ---------------------------------------------------------------- 指令（UDP）
@@ -190,7 +308,7 @@ static void handleCommand(const char *line) {
   lastSeq = seq;
   cmdCount++;
   setServos(servo != 0, pan, tilt);
-  setLaser(laser != 0);
+  setLaser(laser != 0 && !(servoOn && millis() - servoOnAt < SERVO_SETTLE_MS));
 }
 
 static void pollUdp() {
@@ -219,9 +337,11 @@ static esp_err_t captureHandler(httpd_req_t *req) {
   if (!cameraOk) return replyNoCamera(req);
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) {
+    cameraFails = cameraFails + 1;
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
+  cameraFails = 0;
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
@@ -230,17 +350,26 @@ static esp_err_t captureHandler(httpd_req_t *req) {
 }
 
 static esp_err_t statusHandler(httpd_req_t *req) {
-  char json[640];
+  static char json[1400];  // 状態を返すのはこのサーバーの 1 つの処理だけなので、使い回してよい
   const esp_partition_t *running = esp_ota_get_running_partition();
   snprintf(json, sizeof(json),
            "{\"fw\":\"%s\",\"built\":\"%s %s\",\"partition\":\"%s\",\"uptime_s\":%lu,\"link\":\"%s\",\"rssi\":%d,"
            "\"ssid\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"laser\":%d,\"servo\":%d,\"pan_us\":%d,\"tilt_us\":%d,"
            "\"cmd_age_ms\":%lu,\"cmd_count\":%lu,\"button\":%lu,\"stream_clients\":%d,\"updating\":%d,\"trial\":%d,"
-           "\"camera\":%d,\"free_heap\":%u,\"free_psram\":%u}",
+           "\"camera\":%d,\"camera_fails\":%d,\"free_heap\":%u,\"min_heap\":%u,\"free_psram\":%u,"
+           "\"moving\":%d,\"speed\":%d,\"accel\":%d,"
+           "\"reset\":\"%s\",\"boots\":%lu,\"brownouts\":%lu,\"crashes\":%lu,\"power_ons\":%lu,"
+           "\"last\":{\"known\":%d,\"planned\":%d,\"uptime_s\":%lu,\"servo\":%d,\"moving\":%d,\"laser\":%d}}",
            FW_VERSION, __DATE__, __TIME__, running ? running->label : "?", millis() / 1000, wired ? "eth" : "wifi",
-           wired ? 0 : WiFi.RSSI(), wired ? "" : wifiSsid.c_str(), netIp().toString().c_str(), netMac().c_str(), laserOn ? 1 : 0, servoOn ? 1 : 0, panUs, tiltUs,
+           wired ? 0 : WiFi.RSSI(), wired ? "" : wifiSsid.c_str(), netIp().toString().c_str(), netMac().c_str(), laserOn ? 1 : 0, servoOn ? 1 : 0,
+           (int)lroundf(panAxis.pos), (int)lroundf(tiltAxis.pos),
            millis() - lastCmdMs, cmdCount, buttonCount, streamClients, updating ? 1 : 0, newFirmware ? 1 : 0, cameraOk ? 1 : 0,
-           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+           cameraFails, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram(),
+           servoOn && (panAxis.moving() || tiltAxis.moving()) ? 1 : 0, (int)servoSpeed, (int)servoAccel,
+           resetName(resetReason), (unsigned long)bootCount, (unsigned long)brownoutCount, (unsigned long)crashCount,
+           (unsigned long)powerOnCount, lastState.magic ? 1 : 0, lastState.flags & F_PLANNED ? 1 : 0,
+           (unsigned long)lastState.uptimeS, lastState.flags & F_SERVO ? 1 : 0, lastState.flags & F_MOVING ? 1 : 0,
+           lastState.flags & F_LASER ? 1 : 0);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -257,11 +386,13 @@ static esp_err_t streamHandler(httpd_req_t *req) {
   while (res == ESP_OK) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) {
-      if (++failures > 100) break;  // カメラが応答しない: 接続を切って NAS に再接続させる
+      cameraFails = cameraFails + 1;
+      if (++failures >= 3) break;  // カメラが応答しない: 接続を切って NAS に再接続させる
       delay(10);
       continue;
     }
     failures = 0;
+    cameraFails = 0;
     int n = snprintf(part, sizeof(part), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
                      (unsigned)fb->len);
     res = httpd_resp_send_chunk(req, part, n);
@@ -302,7 +433,7 @@ static void revertToPrevious(const char *reason) {
       esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, label.c_str());
   if (prev && prev != esp_ota_get_running_partition()) esp_ota_set_boot_partition(prev);
   delay(200);
-  ESP.restart();
+  restartNow();
 }
 
 static void confirmFirmware() {
@@ -382,20 +513,43 @@ static String formValue(const String &body, const char *name) {
   return urlDecode(end < 0 ? body.substring(start) : body.substring(start, end));
 }
 
-static esp_err_t wifiHandler(httpd_req_t *req) {
-  if (!authorized(req)) return reply(req, "403 Forbidden", "key が違います");
-  if (req->content_len <= 0 || req->content_len > 512) return reply(req, "400 Bad Request", "ssid=...&pass=... を送ってください");
+// "a=1&b=2" の形の本文を受け取る（512 バイトまで）
+static bool readForm(httpd_req_t *req, String &out) {
+  if (req->content_len <= 0 || req->content_len > 512) return false;
   char body[513];
   size_t got = 0;
   while (got < req->content_len) {
     int r = httpd_req_recv(req, body + got, req->content_len - got);
     if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-    if (r <= 0) return reply(req, "400 Bad Request", "受信に失敗しました");
+    if (r <= 0) return false;
     got += r;
   }
   body[got] = 0;
-  String ssid = formValue(String(body), "ssid");
-  String pass = formValue(String(body), "pass");
+  out = body;
+  return true;
+}
+
+// サーボの速さ・加速度を変えて保存する（音や電源の様子を見ながら、書き換えずに調整できるように）
+static esp_err_t motionHandler(httpd_req_t *req) {
+  if (!authorized(req)) return reply(req, "403 Forbidden", "key が違います");
+  String body;
+  if (!readForm(req, body)) return reply(req, "400 Bad Request", "speed=...&accel=... を送ってください");
+  long speed = formValue(body, "speed").toInt(), accel = formValue(body, "accel").toInt();
+  if (speed < SERVO_SPEED_MIN || speed > SERVO_SPEED_MAX || accel < SERVO_ACCEL_MIN || accel > SERVO_ACCEL_MAX)
+    return reply(req, "400 Bad Request", "speed は 300〜20000、accel は 3000〜1000000 で指定してください");
+  servoSpeed = speed;
+  servoAccel = accel;
+  prefs.putFloat("speed", servoSpeed);
+  prefs.putFloat("accel", servoAccel);
+  return reply(req, "200 OK", "OK");
+}
+
+static esp_err_t wifiHandler(httpd_req_t *req) {
+  if (!authorized(req)) return reply(req, "403 Forbidden", "key が違います");
+  String body;
+  if (!readForm(req, body)) return reply(req, "400 Bad Request", "ssid=...&pass=... を送ってください");
+  String ssid = formValue(body, "ssid");
+  String pass = formValue(body, "pass");
   if (ssid.length() == 0) return reply(req, "400 Bad Request", "ssid が空です");
   prefs.putString("ssid", ssid);
   prefs.putString("pass", pass);
@@ -444,6 +598,7 @@ static void startHttp() {
     registerUri(ctrlHttpd, "/update", HTTP_POST, updateHandler);
     registerUri(ctrlHttpd, "/reboot", HTTP_POST, rebootHandler);
     registerUri(ctrlHttpd, "/wifi", HTTP_POST, wifiHandler);
+    registerUri(ctrlHttpd, "/motion", HTTP_POST, motionHandler);
   }
   // 映像は 1 本の接続が送り続けるので、静止画・状態とは別のサーバーにする
   config.server_port = 81;
@@ -579,7 +734,10 @@ static void startOta() {
   ArduinoOTA.setHostname(CATTOY_HOSTNAME);
   if (strlen(CATTOY_KEY)) ArduinoOTA.setPassword(CATTOY_KEY);
   ArduinoOTA.onStart([]() { enterSafeState(); });
-  ArduinoOTA.onEnd([]() { armTrial(); });
+  ArduinoOTA.onEnd([]() {
+    armTrial();
+    saveLastState(true);
+  });
   ArduinoOTA.onError([](ota_error_t) { updating = false; });
   ArduinoOTA.begin();
 }
@@ -595,6 +753,9 @@ void setup() {
   asm volatile("" ::"r"(CATTOY_FW_TAG));  // 目印がリンク時に削られないよう参照しておく
 
   prefs.begin("cattoy", false);
+  recordReset();
+  servoSpeed = constrain(prefs.getFloat("speed", SERVO_SPEED_US), (float)SERVO_SPEED_MIN, (float)SERVO_SPEED_MAX);
+  servoAccel = constrain(prefs.getFloat("accel", SERVO_ACCEL_US), (float)SERVO_ACCEL_MIN, (float)SERVO_ACCEL_MAX);
   idfPendingVerify = isNewFirmware();
   newFirmware = idfPendingVerify || prefs.getUChar("trial", 0) != 0;
   if (newFirmware) {
@@ -619,7 +780,7 @@ void setup() {
     // 書き換える前は動いていたのなら、新しい版のせい。確定せずに再起動する（3 回続いたら前の版に戻る）
     if (newFirmware && prefs.getUChar("camera", 1)) {
       delay(5000);
-      ESP.restart();
+      restartNow();
     }
     Serial.println("カメラなしで続けます（ケーブルを確認してください。状態の確認とファームウェアの書き換えはできます）");
   }
@@ -640,24 +801,37 @@ void setup() {
 void loop() {
   if (rebootAt && (long)(millis() - rebootAt) >= 0) {
     setLaser(false);
-    ESP.restart();
+    restartNow();
   }
   if (setupMode) {
     setLed(20, 0, 20);  // 紫=設定用アクセスポイントを出している
-    if (millis() > SETUP_AP_TIMEOUT_MS) ESP.restart();
+    if (millis() > SETUP_AP_TIMEOUT_MS) restartNow();
     delay(20);
     return;
   }
   ArduinoOTA.handle();
   pollUdp();
+  stepServos();
 
   // カメラなしで動いているときは、ときどき再起動して試し直す（書き換え中と、サーボ・レーザーを動かしている間は待つ）
-  if (!cameraOk && !updating && !servoOn && !laserOn && millis() > CAMERA_RETRY_MS) ESP.restart();
+  if (!cameraOk && !updating && !servoOn && !laserOn && millis() > CAMERA_RETRY_MS) restartNow();
+  // 動いていたカメラが止まったときも、再起動して直す
+  if (cameraOk && cameraFails >= CAMERA_FAIL_LIMIT && !updating && !servoOn && !laserOn) {
+    Serial.println("カメラが応答しなくなったので再起動します");
+    restartNow();
+  }
 
   // 見張り役: NAS からの指令が途絶えたら止める
   unsigned long age = millis() - lastCmdMs;
   if (laserOn && age > LASER_TIMEOUT_MS) setLaser(false);
-  if (servoOn && age > SERVO_TIMEOUT_MS) setServos(false, panUs, tiltUs);
+  if (servoOn && age > SERVO_TIMEOUT_MS) setServos(false, panAxis.target, tiltAxis.target);
+
+  // 再起動に備えて、今の様子を書いておく
+  static unsigned long notedAt = 0;
+  if (millis() - notedAt >= 50) {
+    notedAt = millis();
+    saveLastState(false);
+  }
 
   // 有線でつないだ後、LAN が切れたままなら再起動する（ケーブルが抜けたままなら、次は Wi-Fi でつなぐ）
   static unsigned long netLostAt = 0;
@@ -668,7 +842,7 @@ void loop() {
   } else if (wired && millis() - netLostAt > ETH_LOST_RESTART_MS) {
     Serial.println("有線 LAN が切れたままなので再起動します");
     setLaser(false);
-    ESP.restart();
+    restartNow();
   }
 
   // BOOT ボタン: 押された回数を数える（NAS が /status を見て ON/OFF を切り替える）
