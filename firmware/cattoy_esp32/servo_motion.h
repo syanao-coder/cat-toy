@@ -22,6 +22,9 @@ struct ServoAxis {
     vel = 0;
   }
 
+  // 目標の近く（tolerance us 以内）まで来ているか
+  bool near(float tolerance) const { return fabsf((float)target - pos) <= tolerance; }
+
   bool moving() const { return vel != 0 || (int)lroundf(pos) != target; }
 
   // dt 秒だけ進める。目標の手前から減速して、行き過ぎずに止まる

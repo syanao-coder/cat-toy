@@ -23,7 +23,7 @@ int main(int argc, char **argv) {
     a.target = target;
     if (first) { a.start(); first = false; }
     a.step(dt, speed, accel);
-    printf("%f %f %d\\n", a.pos, a.vel, a.moving() ? 1 : 0);
+    printf("%f %f %d %d\\n", a.pos, a.vel, a.moving() ? 1 : 0, a.near(45) ? 1 : 0);
   }
 }
 """
@@ -41,7 +41,9 @@ def simulate(tmp_path_factory):
     def run(start, targets, speed=SPEED, accel=ACCEL):
         text = f"{start} {DT} {speed} {accel}\n" + "\n".join(map(str, targets))
         out = subprocess.run([d / "sim"], input=text, capture_output=True, text=True, check=True).stdout
-        return [(float(p), float(v), m == "1") for p, v, m in (line.split() for line in out.splitlines())]
+        rows = [line.split() for line in out.splitlines()]
+        run.near = [r[3] == "1" for r in rows]
+        return [(float(p), float(v), m == "1") for p, v, m, _ in rows]
 
     return run
 
@@ -79,6 +81,18 @@ def test_follows_moving_target_closely(simulate):
     track = simulate(900, targets)
     lag = [t - p for t, (p, _, _) in zip(targets[15:], track[15:])]
     assert max(abs(x) for x in lag) < 2 * 2000 / 180
+
+
+def test_laser_gate(simulate):
+    """レーザーを点けてよい範囲（狙いの 45us = 4° 以内）: 大きく移動する途中は外れ、遊びの速い動きでは外れない。"""
+    track = simulate(833, [2167] * 50)
+    assert simulate.near == [abs(2167 - p) <= 45 for p, _, _ in track]
+    assert not any(simulate.near[:15]) and simulate.near[-1]
+    speed = 110 * 2000 / 180
+    simulate(900, [round(900 + speed * DT * i) for i in range(45)])
+    assert all(simulate.near)
+    simulate(833, [2167] * 50, speed=1500, accel=15000)  # 静かな設定では、着くまで長く消えている
+    assert not any(simulate.near[:40])
 
 
 def test_turns_back_smoothly(simulate):

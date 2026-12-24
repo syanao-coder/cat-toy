@@ -20,6 +20,7 @@
 //           W5500 がない・ケーブルが抜けている・IP がもらえないときは、今までどおり Wi-Fi を使う。
 //
 // 安全装置: 指令が 0.3 秒届かなければレーザーを消し、3 秒届かなければサーボを止める。
+//           サーボが狙いの近く（4° 以内）に来るまでは、点灯の指示があっても点けない（移動の途中を照らさない）。
 //           Wi-Fi が切れても NAS のプログラムが止まっても、書き換え中も、レーザーが点いたままにはならない。
 //
 // サーボ: 指示された角度へ、速さと加速度を抑えて近づける（servo_motion.h）。電流の山と音を抑えるため。
@@ -105,6 +106,7 @@ extern "C" const char CATTOY_FW_TAG[] = "CATTOY_FW|" FW_VERSION "|" __DATE__ " "
 #define SERVO_ACCEL_MAX 1000000
 #define SERVO_STAGGER_MS 250      // パルスを出し始めるとき、パンからチルトまでの間（動き出しの電流を重ねない）
 #define SERVO_SETTLE_MS 700       // パルスを出し始めてからこの間は、向きが定まらないのでレーザーを点けない
+#define LASER_AIM_US 45           // 狙いからこれ以上（45us = 4°）離れている間は、レーザーを点けない（移動の途中を照らさない）
 
 #define UDP_PORT 4210
 #define LASER_TIMEOUT_MS 300
@@ -134,6 +136,7 @@ static httpd_handle_t ctrlHttpd = NULL;
 static httpd_handle_t streamHttpd = NULL;
 
 static volatile bool laserOn = false;
+static volatile bool laserWanted = false;  // NAS からの点灯の指示（実際に点けるかは applyLaser() が決める）
 static volatile bool servoOn = false;
 static ServoAxis panAxis, tiltAxis;           // 今のパルス幅と目標
 static bool panAttached = false, tiltAttached = false;
@@ -284,6 +287,17 @@ static void stepServos() {
   if (tiltAttached || now - servoOnAt >= SERVO_STAGGER_MS) stepAxis(tiltAxis, tiltAttached, TILT_PIN, dt);
 }
 
+// サーボが狙いの近くまで来ているか（パルスを出していないときは動かないので、来ているとみなす）
+static bool servoAimed() {
+  if (!servoOn) return true;
+  return millis() - servoOnAt >= SERVO_SETTLE_MS && panAxis.near(LASER_AIM_US) && tiltAxis.near(LASER_AIM_US);
+}
+
+static void applyLaser() {
+  bool on = laserWanted && !updating && servoAimed();
+  if (on != laserOn) setLaser(on);
+}
+
 static void setLed(uint8_t r, uint8_t g, uint8_t b) {
   rgbLedWrite(RGB_LED_PIN, r, g, b);
 }
@@ -291,6 +305,7 @@ static void setLed(uint8_t r, uint8_t g, uint8_t b) {
 // 書き換え・再起動の前に、レーザーとサーボを確実に止めて指令を受け付けなくする
 static void enterSafeState() {
   updating = true;
+  laserWanted = false;
   setLaser(false);
   setServos(false, panAxis.target, tiltAxis.target);
 }
@@ -308,7 +323,8 @@ static void handleCommand(const char *line) {
   lastSeq = seq;
   cmdCount++;
   setServos(servo != 0, pan, tilt);
-  setLaser(laser != 0 && !(servoOn && millis() - servoOnAt < SERVO_SETTLE_MS));
+  laserWanted = laser != 0;
+  applyLaser();
 }
 
 static void pollUdp() {
@@ -812,6 +828,7 @@ void loop() {
   ArduinoOTA.handle();
   pollUdp();
   stepServos();
+  applyLaser();
 
   // カメラなしで動いているときは、ときどき再起動して試し直す（書き換え中と、サーボ・レーザーを動かしている間は待つ）
   if (!cameraOk && !updating && !servoOn && !laserOn && millis() > CAMERA_RETRY_MS) restartNow();
@@ -823,7 +840,10 @@ void loop() {
 
   // 見張り役: NAS からの指令が途絶えたら止める
   unsigned long age = millis() - lastCmdMs;
-  if (laserOn && age > LASER_TIMEOUT_MS) setLaser(false);
+  if (age > LASER_TIMEOUT_MS) {
+    laserWanted = false;
+    if (laserOn) setLaser(false);
+  }
   if (servoOn && age > SERVO_TIMEOUT_MS) setServos(false, panAxis.target, tiltAxis.target);
 
   // 再起動に備えて、今の様子を書いておく
