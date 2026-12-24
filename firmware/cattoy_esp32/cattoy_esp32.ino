@@ -38,6 +38,7 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 
+#include "driver/ledc.h"
 #include "esp_camera.h"
 #include "esp_core_dump.h"
 #include "esp_flash.h"
@@ -47,7 +48,7 @@
 #include "servo_motion.h"
 #include "secrets.h"  // secrets.example.h をコピーして作る（Wi-Fi の SSID・パスワードなど）
 
-#define FW_VERSION "0.5.1"
+#define FW_VERSION "0.5.2"
 
 // NAS が書き込む前に「このリポジトリのファームウェアか」「版とビルド日時」を確かめるための目印。消さないこと。
 // （目印のないファームウェアには遠隔更新や自動の巻き戻しが入っておらず、書き込むと設置したまま戻せなくなるため）
@@ -96,6 +97,9 @@ extern "C" const char CATTOY_FW_TAG[] = "CATTOY_FW|" FW_VERSION "|" __DATE__ " "
 #define SERVO_RES_BITS 14
 #define PAN_LEDC_CH 4  // カメラのクロックが LEDC チャンネル 0（タイマー 0）を使うので、別のチャンネル・タイマーにする
 #define TILT_LEDC_CH 5
+// サーボはパルスを受けた直後に大きな電流を使う。2 つのパルスが同時に始まると電流の山が重なって電圧が下がるので、
+// チルトのパルスを半周期（10 ms）遅らせる
+#define TILT_PHASE (1 << (SERVO_RES_BITS - 1))
 #define PULSE_MIN_US 500
 #define PULSE_MAX_US 2500
 
@@ -393,7 +397,7 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            "\"ssid\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"laser\":%d,\"servo\":%d,\"pan_us\":%d,\"tilt_us\":%d,"
            "\"cmd_age_ms\":%lu,\"cmd_count\":%lu,\"button\":%lu,\"stream_clients\":%d,\"updating\":%d,\"trial\":%d,"
            "\"camera\":%d,\"camera_fails\":%d,\"free_heap\":%u,\"min_heap\":%u,\"free_psram\":%u,"
-           "\"moving\":%d,\"speed\":%d,\"accel\":%d,"
+           "\"moving\":%d,\"speed\":%d,\"accel\":%d,\"phase\":%d,"
            "\"reset\":\"%s\",\"boots\":%lu,\"brownouts\":%lu,\"crashes\":%lu,\"power_ons\":%lu,"
            "\"last\":{\"known\":%d,\"planned\":%d,\"uptime_s\":%lu,\"servo\":%d,\"moving\":%d,\"laser\":%d},"
            "\"reset_code\":%d,\"crash\":%s}",
@@ -403,6 +407,7 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            millis() - lastCmdMs, cmdCount, buttonCount, streamClients, updating ? 1 : 0, newFirmware ? 1 : 0, cameraOk ? 1 : 0,
            cameraFails, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram(),
            servoOn && (panAxis.moving() || tiltAxis.moving()) ? 1 : 0, (int)servoSpeed, (int)servoAccel,
+           ledc_get_hpoint((ledc_mode_t)(TILT_LEDC_CH / 8), (ledc_channel_t)(TILT_LEDC_CH % 8)),
            resetName(resetReason), (unsigned long)bootCount, (unsigned long)brownoutCount, (unsigned long)crashCount,
            (unsigned long)powerOnCount, lastState.magic ? 1 : 0, lastState.flags & F_PLANNED ? 1 : 0,
            (unsigned long)lastState.uptimeS, lastState.flags & F_SERVO ? 1 : 0, lastState.flags & F_MOVING ? 1 : 0,
@@ -821,6 +826,8 @@ void setup() {
 
   ledcAttachChannel(PAN_PIN, SERVO_FREQ_HZ, SERVO_RES_BITS, PAN_LEDC_CH);
   ledcAttachChannel(TILT_PIN, SERVO_FREQ_HZ, SERVO_RES_BITS, TILT_LEDC_CH);
+  // 開始位置は、このあと ledcWrite() で幅を変えても保たれる
+  ledc_set_duty_with_hpoint((ledc_mode_t)(TILT_LEDC_CH / 8), (ledc_channel_t)(TILT_LEDC_CH % 8), 0, TILT_PHASE);
   ledcWrite(PAN_PIN, 0);
   ledcWrite(TILT_PIN, 0);
 
