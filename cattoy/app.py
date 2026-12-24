@@ -352,6 +352,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "latency_ms": round(p.latency * 1000) if p else 0,
                 "session_played_s": round(p.behavior.played_s) if p else 0,
                 "session_max_s": cfg.play.session_max_s,
+                "cooldown_s": cfg.play.cooldown_s,
                 "cooldown_left_s": round(cooldown_left),
                 "today_play_s": round(store.today_play_s()),
                 "recent": store.recent(),
@@ -482,6 +483,23 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             log.info("操作画面から禁止エリアを保存しました（%d 個）: %s", len(zones), zones)
             return {"ok": True, "zones": zones}
 
+        def save_play_settings(body: bytes) -> dict:
+            """遊ぶ時間帯・1 回の長さ・休憩。送られた項目だけを変える。"""
+            data = _json_body(body)
+            values = {k: data[k] for k in ("active_hours", "session_max_s", "cooldown_s") if k in data}
+            if not values:
+                raise ValueError("変える項目がありません")
+            try:
+                save_ui_settings(cfg, "play", values)
+            except TypeError as e:
+                raise ValueError("数字で指定してください") from e
+            p = play
+            if p is not None:
+                p.behavior.shorten_cooldown(time.monotonic())
+            saved = {k: getattr(cfg.play, k) for k in ("active_hours", "session_max_s", "cooldown_s")}
+            log.info("操作画面から遊ぶ時間の設定を保存しました: %s", saved)
+            return {"ok": True, **saved}
+
         def maintenance_actions() -> dict:
             actions = {
                 "/api/calibrate": start_calibration,
@@ -490,6 +508,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "/api/aim/stop": stop_aim,
                 "/api/servo-limits": save_servo_limits,
                 "/api/no-go-zones": save_no_go_zones,
+                "/api/play-settings": save_play_settings,
             }
             if getattr(pantilt, "link", None) is not None:
                 from . import firmware

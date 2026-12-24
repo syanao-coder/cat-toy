@@ -13,7 +13,7 @@ import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 log = logging.getLogger(__name__)
 
@@ -252,10 +252,39 @@ def normalize_zones(raw: Any) -> list[list[float]]:
 # 操作画面から変えてよい設定（セクション → 項目）
 UI_EDITABLE = {
     "servo": ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home"),
-    "play": ("no_go_zones",),
+    "play": ("no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
 }
+
+
+def normalize_hours(raw: Any) -> str:
+    """動作する時間帯を "07:00-23:00" の形にそろえる（"" は一日中）。おかしければ ValueError。"""
+    if not isinstance(raw, str):
+        raise ValueError("時間帯は 07:00-23:00 の形で指定してください")
+    hours = parse_active_hours(raw)
+    if hours is None:
+        return ""
+    if hours[0] == hours[1]:
+        raise ValueError("始まりと終わりが同じ時刻です。一日中にするときは「一日中」を選んでください")
+    return "-".join(t.strftime("%H:%M") for t in hours)
+
+
+def _seconds_between(name: str, lo: float, hi: float) -> Callable[[Any], float]:
+    def check(raw: Any) -> float:
+        value = float(raw)
+        if not lo <= value <= hi:
+            raise ValueError(f"{name}は {lo / 60:g}〜{hi / 60:g} 分で指定してください")
+        return value
+
+    return check
+
+
 # 保存・読み込みのときに値を確かめる関数（ないものは今の値と同じ型に変えるだけ）
-_UI_CHECK = {("play", "no_go_zones"): normalize_zones}
+_UI_CHECK = {
+    ("play", "no_go_zones"): normalize_zones,
+    ("play", "active_hours"): normalize_hours,
+    ("play", "session_max_s"): _seconds_between("1 回の長さ", 60, 3600),
+    ("play", "cooldown_s"): _seconds_between("休憩", 60, 12 * 3600),
+}
 
 
 def _ui_value(cfg: Config, section: str, key: str, value: Any) -> Any:
@@ -288,6 +317,7 @@ def save_ui_settings(cfg: Config, section: str, values: Mapping[str, Any]) -> No
     bad = set(values) - set(allowed)
     if bad:
         raise ValueError(f"操作画面からは変えられない項目です: {', '.join(sorted(bad))}")
+    values = {k: _ui_value(cfg, section, k, v) for k, v in values.items()}  # 1 つでも不正なら、何も変えない
     path = cfg.resolve(cfg.runtime.settings_path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -295,7 +325,6 @@ def save_ui_settings(cfg: Config, section: str, values: Mapping[str, Any]) -> No
         data = {}
     obj = getattr(cfg, section)
     for key, value in values.items():
-        value = _ui_value(cfg, section, key, value)
         setattr(obj, key, value)
         data.setdefault(section, {})[key] = value
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")

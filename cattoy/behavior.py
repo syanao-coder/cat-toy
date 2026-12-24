@@ -127,6 +127,10 @@ class PlayBehavior:
         m = self.cfg.no_go_margin * self.image_size[0]
         self.no_go = [expand_rect(z, m) for z in zones]
 
+    def shorten_cooldown(self, now: float) -> None:
+        """休憩の長さの設定を短くしたとき、今の休憩にも反映する（長くした分は次の休憩から）。"""
+        self.cooldown_until = min(self.cooldown_until, now + self.cfg.cooldown_s)
+
     # ------------------------------------------------------------------ 外部 API
 
     def step(self, now: float, cat: CatState | None, person: bool = False, active_time: bool = True) -> Command:

@@ -82,6 +82,11 @@ button.plain { width: 100%; padding: 12px; border-radius: 12px; border: 1px soli
 .handle.nw { left: 0; top: 0; cursor: nwse-resize; } .handle.ne { left: 100%; top: 0; cursor: nesw-resize; }
 .handle.sw { left: 0; top: 100%; cursor: nesw-resize; } .handle.se { left: 100%; top: 100%; cursor: nwse-resize; }
 .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.field { align-items: center; }
+.field input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+               padding: 7px 8px; }
+.field input[type=number] { width: 72px; text-align: right; }
+.field input:disabled { opacity: .4; }
 .hint { font-size: 13px; color: var(--sub); margin: 8px 0 0; }
 pre { background: var(--bg); padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all;
       font-size: 12px; }
@@ -105,6 +110,19 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
   <div class="big" id="today">–</div>
   <div class="bars" id="bars"></div>
   <div class="days" id="days"></div>
+</section>
+
+<section class="card">
+  <details id="playBox">
+    <summary style="margin-top:0">遊ぶ時間の設定</summary>
+    <label style="display:block;margin:12px 0;font-size:15px"><input type="checkbox" id="allDay"> 一日中</label>
+    <div class="row field"><span>時間帯</span><span><input type="time" id="hFrom"> 〜 <input type="time" id="hTo"></span></div>
+    <div class="row field"><span>1 回の長さ</span><span><input type="number" id="sessMin" min="1" max="60" step="1" inputmode="numeric"> 分まで</span></div>
+    <div class="row field"><span>遊んだ後の休憩</span><span><input type="number" id="coolMin" min="1" max="720" step="1" inputmode="numeric"> 分</span></div>
+    <p class="hint" id="playHint"></p>
+    <button class="plain" id="playSave" style="margin-top:8px">保存する</button>
+    <div id="playMsg" class="hint"></div>
+  </details>
 </section>
 
 <section class="card" id="live">
@@ -383,6 +401,35 @@ $('liveImg').onclick = e => {
   $('pts').textContent = 'play_area = [' + pts.join(', ') + ']\\nfinish_point = ' + pts[pts.length - 1];
 };
 $('clearPts').onclick = () => { pts = []; $('pts').textContent = '（まだ記録していません）'; };
+
+// ---------------------------------------------------------------- 遊ぶ時間の設定（開いたときに今の値を入れ、書き換えている間は上書きしない）
+function fillPlay() {
+  if (!st) return;
+  const [a, b] = (st.active_hours || '').split('-');
+  $('allDay').checked = !st.active_hours;
+  $('hFrom').value = (a || '07:00').trim(); $('hTo').value = (b || '23:00').trim();
+  $('sessMin').value = Math.round(st.session_max_s / 60 * 10) / 10;
+  $('coolMin').value = Math.round((st.cooldown_s ?? 1800) / 60 * 10) / 10;
+  playHint();
+}
+function playHint() {
+  const all = $('allDay').checked, a = $('hFrom').value, b = $('hTo').value;
+  $('hFrom').disabled = $('hTo').disabled = all;
+  $('playHint').textContent = !all && a && b && a > b ? '夜をまたいで、翌日の ' + b + ' まで動きます。' : '';
+}
+$('playBox').addEventListener('toggle', () => { if ($('playBox').open) { fillPlay(); $('playMsg').textContent = ''; } });
+['allDay', 'hFrom', 'hTo'].forEach(id => $(id).addEventListener('input', playHint));
+$('playSave').onclick = async () => {
+  const all = $('allDay').checked, a = $('hFrom').value, b = $('hTo').value;
+  const sess = parseFloat($('sessMin').value), cool = parseFloat($('coolMin').value);
+  if ((!all && (!a || !b)) || !(sess > 0) || !(cool > 0)) { $('playMsg').textContent = '空の欄があります'; return; }
+  try {
+    const r = await post('/api/play-settings', { active_hours: all ? '' : a + '-' + b, session_max_s: sess * 60, cooldown_s: cool * 60 });
+    if (st) Object.assign(st, { active_hours: r.active_hours, session_max_s: r.session_max_s, cooldown_s: r.cooldown_s });
+    fillPlay(); refresh();
+    $('playMsg').textContent = '保存しました。すぐに反映されます';
+  } catch (e) { $('playMsg').textContent = '保存できません: ' + e.message; }
+};
 
 // ---------------------------------------------------------------- 調整
 let limits = null, aimSending = false, aimQueued = false, aimInit = false;
