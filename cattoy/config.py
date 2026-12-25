@@ -51,7 +51,7 @@ class DetectorConfig:
     # この家の猫を覚えさせた、猫専用のモデル。ファイルがあれば毎回これで猫を探し、
     # 重い model_path のほう（人と、ふつうの猫）は person_interval_s ごとに調べる。なければ今までどおり model_path だけを使う
     cat_model_path: str = "models/cat.onnx"
-    cat_conf_threshold: float = 0.4
+    cat_conf_threshold: float = 0.5  # 低いと、スリッパや人の足を猫と間違えることがある
     person_interval_s: float = 0.2
 
 
