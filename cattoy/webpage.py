@@ -565,7 +565,7 @@ function renderArea() {
   }
 }
 async function startArea() {
-  if (!confirm('囲んだ所でレーザーを点滅させて、届くように測ります（約 3〜6 分）。\\n' + (st.needs_calibration ? '最初に、光が写る向きを探して部屋のあちこちを照らします。猫と人が部屋にいないことを確かめてください。' : '囲んだ所の近くに、猫と人がいないことを確かめてください。') + '\\n始めますか？')) return;
+  if (!confirm('囲んだ所でレーザーを点滅させて、届くように測ります（約 3〜6 分）。\\n' + (st.needs_calibration ? '最初に、光が写る向きを探して部屋のあちこちを照らします。猫と人が部屋にいないことを確かめてください。' : '猫がいてもかまいません。猫のそばは後回しにして測ります。\\n光の届く所に顔を近づけないでください。') + '\\n始めますか？')) return;
   try {
     await post('/api/calibrate', { area: true });
     areaGrowing = true; $('areaMsg').textContent = '測っています…'; await refresh();

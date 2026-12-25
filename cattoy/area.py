@@ -111,6 +111,7 @@ class Target:
         self.near = AROUND * size[0]
         self._avoid: list[Rect] = []
         self.expect(False)
+        self._spots: dict[tuple[float, float], Point] = {}
         self.lit: list[Point] = []  # 今から光を当てる所の見込み（ピクセル座標の多角形）。まだ分からなければ空
 
     def expect(self, sure: bool) -> None:
@@ -133,6 +134,7 @@ class Target:
                 angles, spots = self._seen(points, grid_angles((a[0], b[0]), (a[1], b[1]), n))
                 if len(angles) >= 0.8 * self.grid * self.grid:
                     break
+        self._spots.update(zip(angles, spots))
         self.lit = convex_hull([*spots, *self.poly])
         return angles
 
@@ -150,8 +152,24 @@ class Target:
             d = max(dist((x, y), (cx, cy)), 1e-9)
             k = 1 + 0.6 * self.near / d
             goal = np.clip((cx + k * (x - cx), cy + k * (y - cy)), 3, np.asarray(self.size) - 4)
-            out.append(angles[int(np.linalg.norm(at - goal, axis=1).argmin())])
+            i = int(np.linalg.norm(at - goal, axis=1).argmin())
+            out.append(angles[i])
+            self._spots[angles[i]] = spots[i]
         return list(dict.fromkeys(out))
+
+    def spot(self, angle: tuple[float, float]) -> Point | None:
+        """angles() や corners() が返した角度で、光が写る見込みの所。"""
+        return self._spots.get(angle)
+
+    def near_points(self, points: Points) -> list[tuple[float, float, float, float]]:
+        """測った点のうち、囲んだ形の中とすぐ外側のもの。"""
+        return [tuple(map(float, p)) for p in points if _distance((p[0], p[1]), self.poly) <= self.near]
+
+    def may_light(self, points: Points) -> list[tuple[float, float]]:
+        """前に測った点のうち、禁止エリアの近くを除いて、もう一度照らしてよい角度。"""
+        ok = [p for p in points if not any(point_in_rect((p[0], p[1]), expand_rect(z, self.near)) for z in self.no_go)]
+        self._spots.update({(p[2], p[3]): (p[0], p[1]) for p in ok})
+        return [(p[2], p[3]) for p in ok]
 
     # ------------------------------------------------------------------ 内部
 
