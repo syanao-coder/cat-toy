@@ -151,3 +151,26 @@ def test_play_time_settings_from_web(tmp_path):
         save_ui_settings(cfg, "play", {"active_hours": "10:00-11:00", "session_max_s": 600, "cooldown_s": 1})
     assert (cfg.play.active_hours, cfg.play.session_max_s) == ("", 300.0)
     assert load_full_config(path, environ=env).play.active_hours == ""
+
+
+def test_play_area_is_checked():
+    from cattoy.config import normalize_area
+
+    assert normalize_area([]) == []
+    assert normalize_area([[0, 0], [1, 0], [0.5, 1.0000001]]) == [[0, 0], [1, 0], [0.5, 1]]
+    for bad in (
+        None, [[0, 0], [1, 1]], [[0, 0], [1, 0], [0.5, 2]], [[0, 0], [1, 0], "ab"], [[0.1, 0.1], [0.11, 0.1], [0.1, 0.11]],
+        [[0, 0], [1, 1], [1, 0], [0, 1]],  # 線が交差している
+        [[k / 50, (k % 2) / 9] for k in range(41)],
+    ):
+        with pytest.raises(ValueError):
+            normalize_area(bad)
+
+
+def test_clamp_stays_inside_concave_shape():
+    from cattoy.geometry import clamp_to_polygon, point_in_polygon
+
+    shape = [(0, 0), (300, 0), (300, 200), (200, 200), (200, 60), (100, 60), (100, 200), (0, 200)]  # 下が開いたコの字
+    for x in range(-40, 341, 7):
+        for y in range(-40, 241, 7):
+            assert point_in_polygon(clamp_to_polygon((x, y), shape), shape), (x, y)

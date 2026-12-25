@@ -121,6 +121,7 @@ class PlayBehavior:
         self._phase = 0.0
         self._reacted = False
         self._aimed_at: float | None = None  # 猫を確認している間に、最初の位置へ向け始めた時刻
+        self._new_area: list[Point] | None = None
         self.no_go: list[Rect] = []
         self.set_no_go_zones(no_go or [])
 
@@ -128,6 +129,23 @@ class PlayBehavior:
         """禁止エリアを入れ替える（操作画面で保存したとき、遊んでいる最中でもすぐ反映する）。"""
         m = self.cfg.no_go_margin * self.image_size[0]
         self.no_go = [expand_rect(z, m) for z in zones]
+
+    def set_area(self, area: list[Point]) -> None:
+        """遊ぶ範囲を入れ替える（操作画面から別のスレッドで呼ばれるので、次の step で反映する）。"""
+        self._new_area = list(area)
+
+    def _apply_area(self, now: float) -> None:
+        area, self._new_area = self._new_area, None
+        if area is None:
+            return
+        self.area = area
+        self._aimed_at = None
+        if self.mode is Mode.PLAY:  # 光が線の外を通らないように、消灯してから新しい範囲の中へ移る
+            self.move, self.move_until, self.anchor = Move.HIDE, now + _FIRST_AIM_S, self._move_dot(self.dot)
+        else:
+            self.dot = self._move_dot(self.dot)
+            if self.mode is Mode.FINISH:
+                self._enter_cooldown(now)
 
     def shorten_cooldown(self, now: float) -> None:
         """休憩の長さの設定を短くしたとき、今の休憩にも反映する（長くした分は次の休憩から）。"""
@@ -140,6 +158,8 @@ class PlayBehavior:
         dt = 0.0 if self._last_t is None else min(max(now - self._last_t, 0.0), 0.2)
         self._last_t = now
         self._phase += dt
+        if self._new_area is not None:
+            self._apply_area(now)
 
         if cat is not None:
             self.last_cat_seen = now

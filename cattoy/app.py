@@ -30,6 +30,7 @@ from . import __version__
 from .behavior import Command, Mode, PlayBehavior
 from .calibration import Calibration
 from .config import Config, is_active_time
+from .area import COVERED, REACH_SHRINK, plan_angles, usable_area
 from .geometry import Point, Rect, rect_near_polygon
 from .hardware import make_camera, make_laser, make_pantilt
 from .motion import MotionGate
@@ -87,13 +88,17 @@ def try_load_calibration(cfg: Config, image_size: tuple[int, int]) -> Calibratio
         return None
 
 
-def play_area(cfg: Config, cal: Calibration, image_size: tuple[int, int]) -> list[Point]:
+def play_area(cfg: Config, cal: Calibration, image_size: tuple[int, int]) -> tuple[list[Point], float]:
+    """遊ぶ範囲（ピクセル座標の多角形）と、囲んだ所のうちレーザーが届く割合。まったく届かなければ ([], 0.0)。"""
+    if not cfg.play.play_area:
+        return cal.default_play_area(), 1.0
+    return usable_area(drawn_area(cfg, image_size), cal, image_size)
+
+
+def drawn_area(cfg: Config, image_size: tuple[int, int]) -> list[Point]:
+    """操作画面で囲んだ範囲（0〜1 の座標）を、画像のピクセル座標にする。"""
     w, h = image_size
-    if cfg.play.play_area:
-        if len(cfg.play.play_area) < 3:
-            raise SystemExit("play_area は 3 点以上で指定してください")
-        return [(x * w, y * h) for x, y in cfg.play.play_area]
-    return cal.default_play_area()
+    return [(x * w, y * h) for x, y in cfg.play.play_area]
 
 
 def no_go_rects(cfg: Config, image_size: tuple[int, int]) -> list[Rect]:
@@ -210,6 +215,10 @@ class _Shared:
         self.error: BaseException | None = None
 
 
+class AreaOutOfReach(ValueError):
+    """囲んだ遊ぶ範囲が、レーザーの届く範囲とまったく重なっていない。"""
+
+
 class PlaySetup:
     """キャリブレーションから決まる、遊びの一式（位置合わせをやり直すと作り直す）。"""
 
@@ -217,12 +226,24 @@ class PlaySetup:
         self.cal = cal
         self.size = size
         self.latency = cal.latency_s
-        self.area = play_area(cfg, cal, size)
+        self.area, self.covered = play_area(cfg, cal, size)
+        if not self.area:
+            raise AreaOutOfReach("囲んだ遊ぶ範囲に、レーザーが届きません")
         self.goal = finish_point(cfg, size)
         self.tracker = CatTracker(lost_timeout_s=cfg.play.lost_timeout_s, max_extrapolate_s=0.5 + self.latency)
         self.behavior = PlayBehavior(
             cfg.play, self.area, size, finish_point=self.goal, latency_s=self.latency, no_go=no_go_rects(cfg, size)
         )
+
+
+SERVO_LIMITS = ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home")
+
+
+def limits_of(angles: list[tuple[float, float]]) -> dict[str, float]:
+    """測る角度がちょうど入る、サーボの可動範囲と待機の向き。"""
+    pans, tilts = [a[0] for a in angles], [a[1] for a in angles]
+    p1, p2, t1, t2 = min(pans), max(pans), min(tilts), max(tilts)
+    return dict(zip(SERVO_LIMITS, (round(v, 1) for v in (p1, p2, t1, t2, (p1 + p2) / 2, (t1 + t2) / 2))))
 
 
 AIM_IDLE_S = 60.0  # 可動範囲の調整で、操作がこれだけないと終了する
@@ -324,7 +345,21 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
         shared = _Shared()
         maint = Maintenance()
         cal = try_load_calibration(cfg, size)
-        play: PlaySetup | None = PlaySetup(cfg, cal, size) if cal is not None else None
+        play: PlaySetup | None = None
+
+        def set_up_play() -> None:
+            """位置合わせの結果と遊ぶ範囲から、遊びの一式を作り直す。範囲に届かなければ遊ばない。"""
+            nonlocal play
+            try:
+                play = PlaySetup(cfg, cal, size) if cal is not None else None
+            except AreaOutOfReach as e:
+                log.warning("%s", e)
+                play = None
+
+        set_up_play()
+
+        def to_ratio(poly: list[Point]) -> list[list[float]]:
+            return [[round(x / size[0], 4), round(y / size[1], 4)] for x, y in poly]
 
         def active_now() -> bool:
             return is_active_time(cfg.play.active_hours, dt.datetime.now().time())
@@ -345,7 +380,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             elif m["mode"] == "aim":
                 label = "可動範囲の調整中"
             elif p is None:
-                label = "位置合わせが必要です"
+                label = "位置合わせが必要です" if cal is None else "囲んだ範囲にレーザーが届きません"
             elif video_lost and vision != "off":
                 label = "映像が届くのを待っています"
             elif dark and vision != "off":
@@ -371,10 +406,10 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "cat_model": hasattr(detector, "detect_fast"),
                 "detect_ms": round(shared.detect_ms, 1),
                 "too_dark": dark,
-                "needs_calibration": p is None,
+                "needs_calibration": cal is None,
                 "calibration": (
-                    {"points": len(p.cal.points), "rms_px": round(p.cal.rms_px, 1), "latency_ms": round(p.latency * 1000)}
-                    if p else None
+                    {"points": len(cal.points), "rms_px": round(cal.rms_px, 1), "latency_ms": round(cal.latency_s * 1000)}
+                    if cal is not None else None
                 ),
                 "latency_ms": round(p.latency * 1000) if p else 0,
                 "session_played_s": round(p.behavior.played_s) if p else 0,
@@ -389,6 +424,13 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "video_lost": video_lost,
                 "app": APP_BUILD,
                 "maintenance": m,
+                "play_area": {
+                    "drawn": cfg.play.play_area,  # 空なら自動
+                    "used": to_ratio(p.area) if p else [],
+                    "reach": to_ratio(cal.default_play_area(REACH_SHRINK)) if cal is not None else [],
+                    "covered": round(p.covered, 3) if p else 0.0,
+                    "enough": bool(p and p.covered >= COVERED),
+                },
                 "no_go_zones": cfg.play.no_go_zones,
                 "servo": {
                     "pan_min": s.pan_min, "pan_max": s.pan_max, "tilt_min": s.tilt_min, "tilt_max": s.tilt_max,
@@ -399,7 +441,17 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
         # ---------------------------------------------------------------- 操作画面からの調整
 
-        def start_calibration(_: bytes) -> dict:
+        def start_calibration(body: bytes) -> dict:
+            """位置合わせ。{"area": true} なら、囲んだ遊ぶ範囲に届くように、測る角度を決め直して行う。"""
+            angles = None
+            if _json_body(body).get("area"):
+                if not cfg.play.play_area:
+                    raise ValueError("先に、映像の上で遊ぶ範囲を囲んで保存してください")
+                if cal is None:
+                    raise ValueError("位置合わせの結果がないので、範囲を広げられません。先に「調整」の ① と ② をしてください")
+                angles = plan_angles(
+                    drawn_area(cfg, size), cal, size, cfg.servo.actuation_range, cfg.calibration.grid, no_go_rects(cfg, size)
+                )
             with maint.lock:
                 if maint.mode == "calibrating":
                     raise ValueError("位置合わせはすでに実行中です")
@@ -420,14 +472,26 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 return "人" if "person" in labels and cfg.play.person_safety else None
 
             def worker() -> None:
-                nonlocal play
+                nonlocal cal
+                s = cfg.servo
+                before = {k: getattr(s, k) for k in SERVO_LIMITS}
                 try:
-                    new_cal = calibrate_with(
-                        cfg, camera, laser, pantilt, progress=maint.set_message,
-                        on_frame=preview.update if preview is not None else None, watch=watch,
-                    )
-                    new_play = PlaySetup(cfg, new_cal, size)
-                    play = new_play
+                    if angles is not None:  # 測っている間だけ仮に広げ、うまくいったら保存する
+                        for k, v in limits_of(angles).items():
+                            setattr(s, k, v)
+                    try:
+                        new_cal = calibrate_with(
+                            cfg, camera, laser, pantilt, progress=maint.set_message,
+                            on_frame=preview.update if preview is not None else None, watch=watch, angles=angles,
+                        )
+                    except BaseException:
+                        for k, v in before.items():
+                            setattr(s, k, v)
+                        raise
+                    if angles is not None:
+                        save_ui_settings(cfg, "servo", limits_of(angles))
+                    cal = new_cal
+                    set_up_play()
                     result = {
                         "ok": True, "points": len(new_cal.points), "rms_px": round(new_cal.rms_px, 1),
                         "latency_ms": round(new_cal.latency_s * 1000),
@@ -501,6 +565,19 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             log.info("操作画面から可動範囲を保存しました: %s", merged)
             return {"ok": True, **merged}
 
+        def save_play_area(body: bytes) -> dict:
+            """映像の上で囲んだ遊ぶ範囲を保存する。[] なら自動（レーザーが届く範囲の全体）に戻す。"""
+            save_ui_settings(cfg, "play", {"play_area": _json_body(body).get("area")})
+            p = play
+            area, covered = play_area(cfg, cal, size) if cal is not None else ([], 0.0)
+            if p is not None and area:  # 遊んでいる最中・休憩中でも、続きのまま入れ替える
+                p.area, p.covered = area, covered
+                p.behavior.set_area(area)
+            else:
+                set_up_play()
+            log.info("操作画面から遊ぶ範囲を保存しました（%d 点・届く割合 %.0f%%）", len(cfg.play.play_area), 100 * covered)
+            return {"ok": True, "drawn": cfg.play.play_area, "covered": round(covered, 3), "enough": covered >= COVERED}
+
         def save_no_go_zones(body: bytes) -> dict:
             zones = normalize_zones(_json_body(body).get("zones"))
             save_ui_settings(cfg, "play", {"no_go_zones": zones})
@@ -534,6 +611,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "/api/aim": aim,
                 "/api/aim/stop": stop_aim,
                 "/api/servo-limits": save_servo_limits,
+                "/api/play-area": save_play_area,
                 "/api/no-go-zones": save_no_go_zones,
                 "/api/play-settings": save_play_settings,
             }
@@ -786,7 +864,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             elif m_mode == "calibrating":
                 cmd = Command(False, None, Mode.IDLE, None, "位置合わせ中")
             elif p is None:
-                cmd = Command(False, None, Mode.IDLE, None, "位置合わせが必要です")
+                cmd = Command(False, None, Mode.IDLE, None, "位置合わせが必要です" if cal is None else "囲んだ範囲にレーザーが届きません")
                 laser.set(False)
             else:
                 if store.enabled:

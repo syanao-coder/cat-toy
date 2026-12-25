@@ -58,11 +58,13 @@ def calibrate_with(
     progress: Callable[[str], None] | None = None,
     on_frame: Callable[[np.ndarray], None] | None = None,
     watch: Callable[[np.ndarray], str | None] | None = None,
+    angles: list[tuple[float, float]] | None = None,
 ) -> Calibration:
     """つながっている機器で測って calibration.json に保存する（操作画面からも使う）。
 
     watch: 消灯中の画像を渡すと、レーザーを点けてはいけない理由（"猫" など）を返す関数。いなくなるまで待つ。
            続けられないときは CalibrationAborted を送出する。
+    angles: 測る角度（パン, チルト）の一覧。なければ、サーボの可動範囲を格子状に測る。
     """
     c, s = cfg.calibration, cfg.servo
     report = progress or (lambda msg: None)
@@ -74,7 +76,7 @@ def calibrate_with(
     try:
         laser.off()
         camera.set_streaming(True)
-        angles = grid_angles((s.pan_min, s.pan_max), (s.tilt_min, s.tilt_max), c.grid)
+        angles = angles or grid_angles((s.pan_min, s.pan_max), (s.tilt_min, s.tilt_max), c.grid)
         points: list[tuple[float, float, float, float]] = []
         report("映像の遅れを測っています")
         latency = None

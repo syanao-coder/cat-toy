@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .geometry import crosses_itself
+
 log = logging.getLogger(__name__)
 
 @dataclass
@@ -121,7 +123,8 @@ class PlayConfig:
     flee_probability: float = 0.7  # 猫が飛びかかってきたとき逃げる確率（残りはわざと捕まえさせる）
 
     # --- 領域（画像サイズで正規化した 0〜1 の座標）---
-    play_area: list[list[float]] = field(default_factory=list)  # 空ならキャリブレーション範囲から自動
+    # 遊ぶ範囲（多角形）。空なら位置合わせで届いた範囲の全体。操作画面の映像の上で囲んで設定できる
+    play_area: list[list[float]] = field(default_factory=list)
     finish_point: list[float] = field(default_factory=list)  # 終了時にここへ誘導（おもちゃ・おやつの場所など）
     # 禁止エリア: レーザーを当てない四角 [左, 上, 右, 下] の並び（窓・テレビ・ソファなど）。操作画面の映像の上で設定できる
     no_go_zones: list[list[float]] = field(default_factory=list)
@@ -189,6 +192,7 @@ def load_config(path: str | Path | None) -> Config:
         kwargs[key] = _fill(_SECTIONS[key], value, key)
     cfg = Config(**kwargs, base_dir=path.resolve().parent)
     parse_active_hours(cfg.play.active_hours)  # 書式チェック
+    cfg.play.play_area = normalize_area(cfg.play.play_area)
     cfg.play.no_go_zones = normalize_zones(cfg.play.no_go_zones)
     return cfg
 
@@ -260,10 +264,38 @@ def normalize_zones(raw: Any) -> list[list[float]]:
     return zones
 
 
+MAX_AREA_POINTS = 40
+
+
+def normalize_area(raw: Any) -> list[list[float]]:
+    """遊ぶ範囲（0〜1 の座標の多角形）を確かめる。[] は自動（位置合わせで届いた範囲の全体）。おかしければ ValueError。"""
+    if not isinstance(raw, list):
+        raise ValueError("遊ぶ範囲は [[横, 縦], ...] の形で指定してください")
+    if not raw:
+        return []
+    if not 3 <= len(raw) <= MAX_AREA_POINTS:
+        raise ValueError(f"遊ぶ範囲は 3〜{MAX_AREA_POINTS} 個の点で囲んでください")
+    area = []
+    for p in raw:
+        try:
+            x, y = (float(v) for v in p)
+        except (TypeError, ValueError):
+            raise ValueError("遊ぶ範囲の点は 2 つの数（横, 縦）で指定してください") from None
+        if not (-1e-6 <= x <= 1 + 1e-6 and -1e-6 <= y <= 1 + 1e-6):
+            raise ValueError("遊ぶ範囲の座標は 0〜1 で指定してください")
+        area.append([round(min(max(x, 0.0), 1.0), 4), round(min(max(y, 0.0), 1.0), 4)])
+    if crosses_itself([(x, y) for x, y in area]):
+        raise ValueError("線が交差しています。交差しないように囲んでください")
+    size = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(area, [*area[1:], area[0]]))) / 2
+    if size < 0.002:
+        raise ValueError("囲んだ範囲が小さすぎます")
+    return area
+
+
 # 操作画面から変えてよい設定（セクション → 項目）
 UI_EDITABLE = {
     "servo": ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home"),
-    "play": ("no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
+    "play": ("play_area", "no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
 }
 
 
@@ -291,6 +323,7 @@ def _seconds_between(name: str, lo: float, hi: float) -> Callable[[Any], float]:
 
 # 保存・読み込みのときに値を確かめる関数（ないものは今の値と同じ型に変えるだけ）
 _UI_CHECK = {
+    ("play", "play_area"): normalize_area,
     ("play", "no_go_zones"): normalize_zones,
     ("play", "active_hours"): normalize_hours,
     ("play", "session_max_s"): _seconds_between("1 回の長さ", 60, 3600),
@@ -354,6 +387,7 @@ def load_full_config(path: str | Path, environ: Mapping[str, str] | None = None)
         log.info("環境変数で設定しました: %s", ", ".join(applied))
     apply_ui_settings(cfg)
     parse_active_hours(cfg.play.active_hours)
+    cfg.play.play_area = normalize_area(cfg.play.play_area)
     cfg.play.no_go_zones = normalize_zones(cfg.play.no_go_zones)
     return cfg
 
