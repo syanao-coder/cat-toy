@@ -39,7 +39,9 @@ from .tracker import CatTracker, Detection
 
 log = logging.getLogger(__name__)
 
-PERSON_HOLD_S = 1.5  # 人を最後に検出してからこの秒数は消灯を続ける
+PERSON_HOLD_S = 1.5  # 人を 1 回だけ検出したとき、この秒数は消灯を続ける（毛布などの一瞬の見間違いで、遊びが長く止まらないように）
+PERSON_STEADY_S = 10.0  # この秒数の間に続けて検出したら、本当に人がいるとみなして、最後の検出からこの秒数は消灯を続ける
+PERSON_AGAIN_S = 1.0  # 「続けて」とみなす、検出どうしの間隔（1 枚の見間違いが隣のコマに続いただけのものは数えない）
 # 動かない「人」でも、遊ぶ範囲からこれ（画像の幅に対する割合。640 なら 20 ピクセル）より近ければ、人として扱う。
 # 狙いのずれ（実機で最大 16 ピクセル）より広く取る
 PERSON_NEAR = 1 / 32
@@ -196,11 +198,33 @@ def too_dark(esp32: dict | None, min_level: int) -> bool:
     return full and cam["level"] < min_level
 
 
+class PersonWatch:
+    """人がいるとみなす時間を決める。
+
+    部屋にいる人でも、姿勢や明るさで検出が数秒ごとに途切れる（実機で最長 7 秒ほど）。
+    途切れるたびにレーザーが点かないように、続けて検出した人は、見失っても長めに「いる」とみなす。
+    """
+
+    def __init__(self) -> None:
+        self._seen: deque[float] = deque()
+        self._until = -1e9
+
+    def seen(self, t: float) -> None:
+        self._seen.append(t)
+        while t - self._seen[0] > PERSON_STEADY_S:
+            self._seen.popleft()
+        steady = t - self._seen[0] >= PERSON_AGAIN_S
+        self._until = max(self._until, t + (PERSON_STEADY_S if steady else PERSON_HOLD_S))
+
+    def present(self, now: float) -> bool:
+        return now < self._until
+
+
 class _Shared:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.cmd: Command | None = None
-        self.person_seen_at = -1e9
+        self.person = PersonWatch()
         self.ignored_at: dict[str, float] = {}  # 動かない物とみなして除いた種類 → 最後に見た時刻
         self.fps = 0.0
         self.detect_ms = 0.0  # 1 枚の認識にかかる時間（ならした値）
@@ -367,7 +391,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
         def status() -> dict:
             now = time.monotonic()
             with shared.lock:
-                cmd, fps, vision, esp, person_at = shared.cmd, shared.fps, shared.vision, shared.esp32, shared.person_seen_at
+                cmd, fps, vision, esp, person = shared.cmd, shared.fps, shared.vision, shared.esp32, shared.person.present(now)
                 video_lost, reboots = shared.video_lost, list(shared.reboots)
             p = play
             active = active_now()
@@ -396,7 +420,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "reason": cmd.reason if cmd else "",
                 "laser": bool(cmd and cmd.laser_on),
                 "cat": bool(p and p.tracker.state_at(now) is not None),
-                "person": now - person_at < PERSON_HOLD_S,
+                "person": person,
                 "ignored": sorted(k for k, at in dict(shared.ignored_at).items() if now - at < 10.0),
                 "active_hours": cfg.play.active_hours,
                 "in_active_hours": active,
@@ -784,7 +808,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         if mode != "off":
                             shared.frame_at = arrived
                         if any(x.label == "person" for x in dets):
-                            shared.person_seen_at = arrived
+                            shared.person.seen(arrived)
                         for x in stills:
                             shared.ignored_at[x.label] = arrived
                         shared.fps = 0.8 * shared.fps + 0.2 / max(now - last, 1e-3)
@@ -870,7 +894,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 if store.enabled:
                     cat = p.tracker.state_at(now)
                     with shared.lock:
-                        person = now - shared.person_seen_at < PERSON_HOLD_S
+                        person = shared.person.present(now)
                         stale = now - shared.frame_at > VIDEO_STALE_S
                         dark = too_dark(shared.esp32, cfg.camera.min_level)
                     cmd = p.behavior.step(now, cat, person, active_now())

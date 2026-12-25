@@ -20,7 +20,7 @@ from .hardware import Camera, Laser, PanTilt, make_camera, make_laser, make_pant
 
 log = logging.getLogger(__name__)
 
-CLEAR_HOLD_S = 3.0  # 猫や人が見えなくなってから、この秒数たったら再開する
+CLEAR_HOLD_S = 8.0  # 猫や人が見えなくなってから、この秒数たったら再開する（部屋にいる人の検出は、最長 7 秒ほど途切れる）
 CLEAR_TIMEOUT_S = 120.0  # 猫や人がこれだけ映り続けたら、位置合わせをやめる
 FRAMES_OFF, FRAMES_ON = 2, 3  # 1 点ごとに撮る枚数（消灯は点灯の前と後にこの枚数ずつ。暗い映像のざらつきを点と間違えないため）
 FIRST_LOOK_S = 1.0  # 映像の遅れがまだ分からないとき、点灯・消灯が映像に出るまで待つ時間

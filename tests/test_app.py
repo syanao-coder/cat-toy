@@ -285,3 +285,40 @@ def test_local_camera_failure_still_stops(sim, monkeypatch):
     monkeypatch.setattr(app, "make_camera", lambda *a: Broken(99))
     with pytest.raises(RuntimeError, match="カメラから"):
         app.run(cfg)
+
+
+def test_person_watch():
+    """一瞬の見間違いは短く、続けて見つけた人は、見失っても長めに「いる」とみなす。"""
+    w = app.PersonWatch()
+    assert not w.present(0.0)
+    for t in (100.0, 100.2, 100.4):  # 隣り合うコマだけの見間違い（毛布など）
+        w.seen(t)
+    assert w.present(101.8) and not w.present(102.0)
+    w.seen(140.0)  # 40 秒後にまた一瞬
+    assert not w.present(141.6)
+
+    w.seen(200.0)
+    w.seen(206.0)  # 部屋にいる人の検出が 6 秒途切れた
+    assert w.present(215.9) and not w.present(216.1)
+    w.seen(214.0)
+    assert w.present(223.9)
+
+
+def test_laser_stays_off_while_person_detection_flickers(sim, monkeypatch):
+    cfg, rec = sim
+    detect, lit_at = FakeDetector.detect, []
+
+    def flicker(self, frame):
+        out = detect(self, frame)
+        el = time.monotonic() - self.t0
+        if el < 0.3 or 1.4 < el < 1.7 or 4.2 < el < 4.5:  # いるはずの人が、2 秒以上も見えなくなる
+            out = [*out, Detection("person", 0.5, (400, 100, 500, 400))]
+        elif 1.7 < el and rec["laser"] and rec["laser"][-1]:
+            lit_at.append(round(el, 1))
+        return out
+
+    monkeypatch.setattr(FakeDetector, "detect", flicker)
+    rec["seconds"] = 6.0
+    with pytest.raises(StopSim):
+        app.run(cfg)
+    assert not lit_at
