@@ -120,7 +120,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
 
 <div id="offline" class="warn"></div>
 <div id="rebooted" class="warn"></div>
-<div id="needcal" class="warn">まだ位置合わせ（キャリブレーション）をしていません。下の「調整」から行ってください。</div>
+<div id="needcal" class="warn">まだ位置合わせをしていません。「ライブ映像を見る」→「遊ぶ範囲を変える」で、遊ばせたい所を囲んで保存してください。</div>
 
 <section class="card hero">
   <button id="toggle" disabled>…</button>
@@ -158,6 +158,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
   <div id="liveBox" hidden>
     <div id="stage"><img id="liveImg" alt="カメラ映像"><div id="zones"></div>
       <svg id="areaSvg" viewBox="0 0 1 1" preserveAspectRatio="none"></svg><div id="areaPts"></div></div>
+    <p class="hint" id="liveLegend"></p>
     <button class="plain" id="areaEdit" style="margin-top:8px">遊ぶ範囲を変える</button>
     <div id="areaTools" hidden>
       <p class="hint" id="areaHow"></p>
@@ -171,7 +172,8 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
       </div>
     </div>
     <div id="areaMsg" class="hint"></div>
-    <button class="plain" id="areaGrow" style="margin-top:8px" hidden>届く範囲を広げる（位置合わせ・約 3 分）</button>
+    <button class="plain" id="areaGrow" style="margin-top:8px" hidden>囲んだ所まで届くように測る</button>
+    <button class="plain" id="areaStop" style="margin-top:8px" hidden>測るのを中止</button>
     <button class="plain" id="zoneEdit" style="margin-top:8px">禁止エリアを設定する</button>
     <div id="zoneTools" hidden>
       <p class="hint">赤い枠の中（と少し外側）には、遊んでいる間レーザーを当てません。窓・テレビ・鏡・ソファの上などを囲ってください。
@@ -205,30 +207,26 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
     </div>
     <div id="centerMsg" style="font-size:14px;margin:8px 0"></div>
     <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
-    <p style="font-size:14px;color:var(--sub)">① 可動範囲: スライダーでレーザーを動かし、<b>床の遊ばせたい範囲の端</b>を記録して保存します。
-      人や猫の目に向けないでください。</p>
-    <div class="row"><span>パン（左右）</span><span id="panVal">–</span></div>
-    <input type="range" id="pan" min="0" max="180" step="1" style="width:100%">
-    <div class="row"><span>チルト（上下）</span><span id="tiltVal">–</span></div>
-    <input type="range" id="tilt" min="0" max="180" step="1" style="width:100%">
-    <label style="display:block;margin:10px 0;font-size:15px"><input type="checkbox" id="aimLaser"> レーザーを点ける</label>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-      <button class="plain" data-set="pan_min">パンの端①に記録</button>
-      <button class="plain" data-set="pan_max">パンの端②に記録</button>
-      <button class="plain" data-set="tilt_min">チルトの端①に記録</button>
-      <button class="plain" data-set="tilt_max">チルトの端②に記録</button>
-    </div>
-    <pre id="limits"></pre>
-    <button class="plain" id="saveLimits">この可動範囲を保存</button>
-    <button class="plain" id="stopAim" style="margin-top:8px">調整を終える（レーザーを消す）</button>
-    <div id="limitMsg" style="font-size:14px;margin:8px 0"></div>
-    <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
-    <p style="font-size:14px;color:var(--sub)">② 位置合わせ: レーザーを 81 か所で点滅させ、カメラの映像とサーボの角度を対応付けます（約 3 分）。
-      <b>猫と人がいない状態で</b>行ってください（映っている間は、消灯して待ちます）。可動範囲を変えたら、やり直してください。</p>
-    <button class="plain" id="calBtn">位置合わせを開始</button>
+    <p style="font-size:14px;color:var(--sub)"><b>レーザーが動く範囲</b>は、上の「ライブ映像」の「遊ぶ範囲を変える」で、映像の上で囲んで決めます。
+      サーボの角度は自動で決まります。</p>
+    <p style="font-size:14px;color:var(--sub)">台やカメラの向きが変わったときは、囲み直してから、位置合わせをやり直してください。レーザーを点滅させて、
+      映像とサーボの角度を対応付けます（約 3〜6 分）。<b>囲んだ所の近くに、猫と人がいない状態で</b>行ってください（いる間は、消灯して待ちます）。</p>
+    <button class="plain" id="calBtn">位置合わせをやり直す</button>
     <button class="plain" id="calCancel" style="margin-top:8px" hidden>位置合わせを中止</button>
     <div id="calMsg" style="font-size:14px;margin:8px 0;white-space:pre-wrap"></div>
     <a id="calImg" href="/calibration.jpg" target="_blank" style="font-size:14px" hidden>結果の画像を見る</a>
+    <details id="manualBox" style="margin-top:12px">
+      <summary>手動で向ける（組み立ての確認・うまくいかないとき）</summary>
+      <p style="font-size:14px;color:var(--sub)">レーザーが点くか、サーボが動くかを確かめます。人や猫の目に向けないでください。</p>
+      <div class="row"><span>パン（左右）</span><span id="panVal">–</span></div>
+      <input type="range" id="pan" min="0" max="180" step="1" style="width:100%">
+      <div class="row"><span>チルト（上下）</span><span id="tiltVal">–</span></div>
+      <input type="range" id="tilt" min="0" max="180" step="1" style="width:100%">
+      <label style="display:block;margin:10px 0;font-size:15px"><input type="checkbox" id="aimLaser"> レーザーを点ける</label>
+      <button class="plain" id="stopAim">終える（レーザーを消す）</button>
+      <div id="limitMsg" style="font-size:14px;margin:8px 0"></div>
+      <pre id="limits"></pre>
+    </details>
   </details>
 </section>
 
@@ -532,7 +530,7 @@ function drawArea() {
     : !areaClosed ? '床の遊ばせたい所を、映像の上でタップして点を打ちながら囲みます。' +
         (area.length < 3 ? 'まず 3 つ以上の点を打ってください。' : '最初の点（青）をタップすると、囲み終わります。')
     : '緑の四角をドラッグすると大きさが、囲みの中をドラッグすると場所が変わります。丸い点を動かすと形が変わり、線をタップすると点が増えます。' +
-        (info.reach.length ? '白い点線は、今レーザーが届く所です。' : '') + '人の顔が来る所・窓・鏡は入れないでください。';
+        (info.reach.length ? '白い点線は、今レーザーが届く所です（はみ出した所は、保存のあとに測ると届きます）。' : '') + '人の顔が来る所・窓・鏡は入れないでください。';
 }
 function endAreaEdit() {
   areaEditing = false; selPt = -1; ptDrag = null;
@@ -541,17 +539,30 @@ function endAreaEdit() {
 }
 function renderArea() {
   const info = areaInfo(), calibrating = st && st.maintenance && st.maintenance.mode === 'calibrating';
-  $('areaGrow').hidden = areaEditing || !st || st.needs_calibration || !info.drawn.length || info.enough;
-  $('areaGrow').disabled = calibrating;
-  const got = Math.floor((info.covered || 0) * 100) + '%', res = st && st.maintenance && st.maintenance.result;
-  $('areaGrow').textContent = '届く範囲を広げる（今は ' + got + '。位置合わせ・約 3 分）';
-  if (areaGrowing && !calibrating && res) {
+  const m = (st && st.maintenance) || {}, res = m.result, got = Math.floor((info.covered || 0) * 100) + '%';
+  $('areaGrow').hidden = areaEditing || calibrating || !st || !info.drawn.length || info.enough;
+  $('areaGrow').textContent = '囲んだ所まで届くように測る（' + (st && st.needs_calibration ? '約 6 分' : '今は ' + got + '・約 4 分') + '）';
+  $('areaStop').hidden = !calibrating;
+  $('liveLegend').hidden = areaEditing || !info.used.length;
+  $('liveLegend').textContent = '水色の線の中が、今レーザーが動く所です' +
+    (info.drawn.length && !info.enough ? '（囲んだ所の ' + got + '。残りは、まだレーザーが届いていません）。' : '。') + '赤い丸はレーザーの狙い、赤い枠は禁止エリアです。';
+  if (calibrating) { areaGrowing = true; $('areaMsg').textContent = '測っています… ' + (m.message || ''); }
+  else if (areaGrowing && res) {
     areaGrowing = false;
-    $('areaMsg').textContent = !res.ok ? '広げられませんでした: ' + res.error
-      : info.enough ? '囲んだ所の全部に、レーザーが届くようになりました。'
-      : '届く範囲が広がりました（囲んだ所の ' + got + '）。まだ足りなければ、もう一度押すとさらに広がります。';
+    $('areaMsg').textContent = !res.ok ? '測れませんでした: ' + res.error
+      : !info.drawn.length || info.enough ? '終わりました。遊ぶ範囲の全部に、レーザーが届きます。'
+      : '終わりました。囲んだ所の ' + got + ' に届きます。残りは、家具の陰や映像の端などで、光が写らない所です。';
   }
 }
+async function startArea() {
+  if (!confirm('囲んだ所でレーザーを点滅させて、届くように測ります（約 3〜6 分）。\\n' + (st.needs_calibration ? '最初に、光が写る向きを探して部屋のあちこちを照らします。猫と人が部屋にいないことを確かめてください。' : '囲んだ所の近くに、猫と人がいないことを確かめてください。') + '\\n始めますか？')) return;
+  try {
+    await post('/api/calibrate', { area: true });
+    areaGrowing = true; $('areaMsg').textContent = '測っています…'; await refresh();
+  } catch (e) { $('areaMsg').textContent = '始められません: ' + e.message; }
+}
+$('areaGrow').onclick = startArea;
+$('areaStop').onclick = () => post('/api/calibrate/cancel').catch(() => {});
 $('areaEdit').onclick = () => {
   endZoneEdit(); $('zoneMsg').textContent = '';
   const info = areaInfo();  // まだ囲んでいなければ、今の範囲（自動）から始める
@@ -573,22 +584,14 @@ async function saveArea(list) {
     const r = await post('/api/play-area', { area: list });
     endAreaEdit(); await refresh();
     $('areaMsg').textContent = !r.drawn.length ? '自動に戻しました（レーザーが届く所の全体で遊びます）'
-      : st && st.needs_calibration ? '保存しました。レーザーを動かすには、下の「調整」で位置合わせをしてください。'
       : r.enough ? '保存しました。すぐに反映されます。'
       : r.covered > 0 ? '保存しました。囲んだ所のうち、今レーザーが届くのは ' + Math.floor(r.covered * 100) + '% です（届く所だけで遊びます）。'
-      : '保存しました。囲んだ所には、まだレーザーが届きません（広げるまで遊びません）。';
+      : '保存しました。囲んだ所には、まだレーザーが届きません（測るまで遊びません）。';
+    if (r.drawn.length && !r.enough) startArea();
   } catch (e) { $('areaMsg').textContent = '保存できません: ' + e.message; }
 }
 $('areaSave').onclick = () => saveArea(area);
 $('areaAuto').onclick = () => { if (confirm('囲んだ範囲を消して、レーザーが届く所の全体で遊ぶように戻します。よいですか？')) saveArea([]); };
-$('areaGrow').onclick = async () => {
-  if (!confirm('囲んだ所でレーザーを点滅させて、届く範囲を広げます（約 3 分）。\\n猫と人が部屋にいないことを確かめてください。始めますか？')) return;
-  try {
-    await post('/api/calibrate', { area: true });
-    $('areaMsg').textContent = '始めました。進み具合は、下の「調整」に出ます。終わったら、届く範囲が広がります。';
-    $('adjustBox').open = true; await refresh(); areaGrowing = true;
-  } catch (e) { $('areaMsg').textContent = '始められません: ' + e.message; }
-};
 function nearestEdge(x, y) {  // 点を足す所（いちばん近い辺の終わり側の番号）と、そこまでの距離（映像の幅に対する割合）
   const r = $('stage').getBoundingClientRect(), k = r.height / r.width;
   let best = area.length, bd = Infinity;
@@ -692,19 +695,16 @@ $('playSave').onclick = async () => {
 };
 
 // ---------------------------------------------------------------- 調整
-let limits = null, aimSending = false, aimQueued = false, aimInit = false;
+let aimSending = false, aimQueued = false, aimInit = false;
 function renderAdjust() {
   const sv = st.servo, m = st.maintenance || {};
-  if (!limits) limits = { pan_min: sv.pan_min, pan_max: sv.pan_max, tilt_min: sv.tilt_min, tilt_max: sv.tilt_max };
   if (!aimInit) {
     $('pan').max = sv.range; $('tilt').max = sv.range;
     $('pan').value = sv.pan; $('tilt').value = sv.tilt; aimInit = true;
   }
   $('panVal').textContent = $('pan').value + '°';
   $('tiltVal').textContent = $('tilt').value + '°';
-  $('limits').textContent = 'パン ' + Math.min(limits.pan_min, limits.pan_max) + '° 〜 ' + Math.max(limits.pan_min, limits.pan_max) +
-    '°　チルト ' + Math.min(limits.tilt_min, limits.tilt_max) + '° 〜 ' + Math.max(limits.tilt_min, limits.tilt_max) + '°' +
-    '（保存済み: パン ' + sv.pan_min + '〜' + sv.pan_max + '°・チルト ' + sv.tilt_min + '〜' + sv.tilt_max + '°）';
+  $('limits').textContent = '今の可動範囲（自動）: パン ' + sv.pan_min + '〜' + sv.pan_max + '°・チルト ' + sv.tilt_min + '〜' + sv.tilt_max + '°';
   const calibrating = m.mode === 'calibrating';
   $('calBtn').disabled = calibrating;
   $('calCancel').hidden = !calibrating;
@@ -735,19 +735,6 @@ async function sendAim() {
   $(id + 'Val').textContent = $(id).value + '°'; sendAim();
 }));
 $('aimLaser').onchange = sendAim;
-document.querySelectorAll('[data-set]').forEach(b => b.onclick = () => {
-  const key = b.dataset.set;
-  limits[key] = +$(key.startsWith('pan') ? 'pan' : 'tilt').value;
-  renderAdjust();
-});
-$('saveLimits').onclick = async () => {
-  const body = {
-    pan_min: Math.min(limits.pan_min, limits.pan_max), pan_max: Math.max(limits.pan_min, limits.pan_max),
-    tilt_min: Math.min(limits.tilt_min, limits.tilt_max), tilt_max: Math.max(limits.tilt_min, limits.tilt_max),
-  };
-  try { await post('/api/servo-limits', body); $('limitMsg').textContent = '保存しました。続けて ② の位置合わせを行ってください。'; limits = null; refresh(); }
-  catch (e) { $('limitMsg').textContent = '保存できません: ' + e.message; }
-};
 $('centerBtn').onclick = async () => {
   $('aimLaser').checked = false;
   $('pan').value = $('tilt').value = 90;
@@ -770,8 +757,10 @@ $('motion').onchange = async () => {
 };
 $('stopAim').onclick = async () => { $('aimLaser').checked = false; await post('/api/aim/stop').catch(() => {}); };
 $('calBtn').onclick = async () => {
-  if (!confirm('レーザーが部屋のあちこちを照らします。猫と人がいないことを確認しましたか？')) return;
   $('aimLaser').checked = false;
+  if (areaInfo().drawn.length) { await startArea(); $('calMsg').textContent = $('areaMsg').textContent; return; }
+  if (st.needs_calibration) { $('calMsg').textContent = '先に、上の「ライブ映像を見る」→「遊ぶ範囲を変える」で、遊ばせたい所を囲んで保存してください。'; return; }
+  if (!confirm('今の可動範囲でレーザーを点滅させます（約 3 分）。猫と人がいないことを確認しましたか？')) return;
   try { await post('/api/calibrate'); refresh(); } catch (e) { $('calMsg').textContent = '開始できません: ' + e.message; }
 };
 

@@ -89,11 +89,8 @@ class Calibration:
 
     def default_play_area(self, shrink: float = 0.08) -> list[Point]:
         """キャリブレーションで実際にレーザーが写った範囲（凸包）を少し縮めたもの。"""
-        hull = convex_hull([(p[0], p[1]) for p in self.points])
-        if len(hull) < 3:
-            w, h = self.image_size
-            return [(0, 0), (w, 0), (w, h), (0, h)]
-        return shrink_polygon(hull, shrink)
+        w, h = self.image_size
+        return reach_polygon(self.points, shrink) or [(0, 0), (w, 0), (w, h), (0, h)]
 
     @classmethod
     def fit(
@@ -172,6 +169,12 @@ class Calibration:
             rms_deg=float(d.get("rms_deg", 0.0)),
             latency_s=float(d.get("latency_s", 0.0)),
         )
+
+
+def reach_polygon(points: Sequence[tuple[float, float, float, float]], shrink: float) -> list[Point]:
+    """光が写った点（x, y, パン, チルト）を囲む形を、少し縮めたもの。囲めなければ []。"""
+    hull = convex_hull([(p[0], p[1]) for p in points])
+    return shrink_polygon(hull, shrink) if len(hull) >= 3 else []
 
 
 def _smooth(img: np.ndarray) -> np.ndarray:

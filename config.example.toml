@@ -24,7 +24,7 @@ device = "auto"         # "auto"（GPU があれば GPU）/ "cuda" / "cpu"
 
 [servo]
 backend = "esp32"
-# 可動範囲（度）。`cattoy hw-test --laser` と `cattoy aim --angles PAN TILT` で確かめ、
+# 可動範囲（度）。操作画面の映像の上で遊ぶ範囲を囲むと、自動で決まる（そちらが優先される）。操作画面を使わないときは、`cattoy hw-test --laser` と `cattoy aim --angles PAN TILT` で確かめ、
 # 床の遊ばせたい範囲だけを照らすように狭める。窓・テレビ・人の顔の高さに届かない範囲にしておくこと。
 pan_min = 40
 pan_max = 140
