@@ -12,9 +12,9 @@ CAT = 60.0  # 体長（ピクセル）
 DT = 0.02
 
 
-def cat_at(c, v=(0.0, 0.0), visible_for=10.0):
+def cat_at(c, v=(0.0, 0.0), visible_for=10.0, others=()):
     hw, hh = CAT / 2, CAT / 3
-    return CatState(center=c, velocity=v, size=CAT, box=(c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh), visible_for=visible_for, age=0.0)
+    return CatState(center=c, velocity=v, size=CAT, box=(c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh), visible_for=visible_for, age=0.0, others=others)
 
 
 def in_keepout(p, cat, margin):
@@ -203,3 +203,29 @@ def test_shorter_cooldown_applies_to_current_break():
     fresh.shorten_cooldown(100.0)  # 休憩中でなければ何も起きない
     fresh.step(100.0, None)
     assert fresh.mode is Mode.IDLE
+
+
+def play_with_two_cats(seed, tell):
+    """1 匹が光を追い、もう 1 匹が部屋を歩き回る。点灯中に、もう 1 匹のそばを照らした回数と、点灯した回数を返す。"""
+    cfg = PlayConfig(session_max_s=60, start_delay_s=0.5)
+    b, rng = PlayBehavior(cfg, AREA, (W, H), rng=random.Random(seed)), random.Random(seed + 100)
+    c, q, goal, near, lit = (320.0, 260.0), (150.0, 150.0), (500.0, 400.0), 0, 0
+    for k in range(3000):
+        hw, hh = CAT / 2, CAT / 3
+        box = (q[0] - hw, q[1] - hh, q[0] + hw, q[1] + hh)
+        cmd = b.step(k * DT, cat_at(c, others=(box,) if tell else ()), False, True)
+        if cmd.laser_on:
+            lit += 1
+            near += in_keepout(cmd.target, cat_at(q), cfg.keepout_margin)
+            c = move_towards(c, cmd.target, 4.0 * CAT * DT)
+        q = move_towards(q, goal, 1.5 * CAT * DT)
+        if dist(q, goal) < 5:
+            goal = (rng.uniform(80, 560), rng.uniform(100, 420))
+    return near, lit
+
+
+def test_never_lights_the_other_cat():
+    results = [play_with_two_cats(seed, tell=True) for seed in range(4)]
+    assert all(near == 0 for near, _ in results)
+    assert all(lit > 400 for _, lit in results)  # それでもちゃんと遊んでいる（知らせないときと同じくらい）
+    assert sum(play_with_two_cats(seed, tell=False)[0] for seed in range(4)) > 0  # 知らせなければ照らしてしまう（この試験が効いている）

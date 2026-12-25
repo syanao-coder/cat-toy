@@ -33,6 +33,7 @@ class CatState:
     box: tuple[float, float, float, float]
     visible_for: float  # 途切れずに見えている秒数
     age: float  # 最後に検出してからの秒数
+    others: tuple[tuple[float, float, float, float], ...] = ()  # 追っていない猫の外接矩形（光を当てないため）
 
     @property
     def speed(self) -> float:
@@ -40,7 +41,10 @@ class CatState:
 
 
 class CatTracker:
-    """1 匹を追う α-β フィルタ。複数匹いるときは直前の位置に近い個体を優先する。"""
+    """1 匹を追う α-β フィルタ。複数匹いるときは直前の位置に近い個体を優先する。
+
+    追っていない猫の位置も others_hold_s の間は覚えておき、光を当てないようにする（検出は途切れることがあるため）。
+    """
 
     def __init__(
         self,
@@ -50,6 +54,7 @@ class CatTracker:
         gate: float = 3.0,
         max_extrapolate_s: float = 0.5,
         gap_reset_s: float = 1.0,
+        others_hold_s: float = 1.5,
     ):
         self.lost_timeout_s = lost_timeout_s
         self.alpha = alpha
@@ -57,6 +62,7 @@ class CatTracker:
         self.gate = gate
         self.max_extrapolate_s = max_extrapolate_s
         self.gap_reset_s = gap_reset_s
+        self.others_hold_s = others_hold_s
         self._lock = threading.Lock()
         self._center: Point | None = None
         self._velocity: Point = (0.0, 0.0)
@@ -64,6 +70,7 @@ class CatTracker:
         self._wh = (0.0, 0.0)
         self._first_seen = 0.0
         self._last_seen = 0.0
+        self._others: list[tuple[float, tuple[float, float, float, float]]] = []  # (見た時刻, 外接矩形)
 
     def update(self, t: float, detections: list[Detection]) -> None:
         with self._lock:
@@ -84,6 +91,7 @@ class CatTracker:
                 pred = self._predict(t)
                 if dist(c, pred) > self.gate * max(self._size, det.size):
                     have_track = False  # 別の個体か誤検出に乗り換え: 作り直す
+                    self._others.append((self._last_seen, self._box(pred)))  # 追っていた猫は、見えないだけでまだそこにいるかもしれない
             if not have_track:
                 self._center = c
                 self._velocity = (0.0, 0.0)
@@ -100,6 +108,14 @@ class CatTracker:
                 if t - self._last_seen > self.gap_reset_s:
                     self._first_seen = t
             self._last_seen = t
+            seen = [(t, d.box) for d in detections if d is not det]
+            # 前に見たほかの猫: 今も見えているか、追っている猫と重なるなら、新しいほうだけでよい
+            old = [(t0, b) for t0, b in self._others if t - t0 <= self.others_hold_s and not any(_overlap(b, d.box) for d in detections)]
+            self._others = seen + old
+
+    def _box(self, c: Point) -> tuple[float, float, float, float]:
+        hw, hh = self._wh[0] / 2, self._wh[1] / 2
+        return (c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh)
 
     def _predict(self, t: float) -> Point:
         assert self._center is not None
@@ -114,13 +130,17 @@ class CatTracker:
             if age > self.lost_timeout_s:
                 return None
             c = self._predict(t)
-            hw, hh = self._wh[0] / 2, self._wh[1] / 2
             return CatState(
                 center=c,
                 # 長く見えていない猫は止まっているものとして扱う
                 velocity=self._velocity if age <= self.max_extrapolate_s else (0.0, 0.0),
                 size=self._size,
-                box=(c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh),
+                box=self._box(c),
                 visible_for=self._last_seen - self._first_seen,
                 age=max(age, 0.0),
+                others=tuple(b for t0, b in self._others if t - t0 <= self.others_hold_s),
             )
+
+
+def _overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
