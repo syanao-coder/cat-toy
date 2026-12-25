@@ -81,6 +81,21 @@ button.plain { width: 100%; padding: 12px; border-radius: 12px; border: 1px soli
           background: #fff; border: 2px solid #f59e0b; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
 .handle.nw { left: 0; top: 0; cursor: nwse-resize; } .handle.ne { left: 100%; top: 0; cursor: nesw-resize; }
 .handle.sw { left: 0; top: 100%; cursor: nesw-resize; } .handle.se { left: 100%; top: 100%; cursor: nwse-resize; }
+#areaSvg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#areaSvg * { vector-effect: non-scaling-stroke; }
+#areaSvg .reach { fill: none; stroke: #fff; stroke-width: 2; stroke-dasharray: 5 5; }
+#areaSvg .shape { fill: rgba(34, 197, 94, .25); stroke: #22c55e; stroke-width: 3; stroke-linejoin: round; }
+#areaSvg .shape.open { fill: none; }
+#areaSvg .shape.bad { stroke: #ef4444; fill: rgba(239, 68, 68, .2); }
+#areaHow { min-height: 4.8em; }  /* 文の長さが変わっても、下のボタンの位置をずらさない（押し間違いを防ぐ） */
+#areaPts { position: absolute; inset: 0; display: none; touch-action: none; cursor: crosshair; }
+#stage.drawing #areaPts { display: block; }
+#stage.drawing #zones { opacity: .5; }
+.pt { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; background: #fff;
+      border: 3px solid #22c55e; box-shadow: 0 1px 4px rgba(0,0,0,.4); cursor: move; }
+.pt::after { content: ''; position: absolute; inset: -12px; border-radius: 50%; }
+.pt.first { border-color: #0ea5e9; }
+.pt.sel { background: #f59e0b; }
 .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
 .field { align-items: center; }
 .field input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
@@ -128,7 +143,22 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
 <section class="card" id="live">
   <button class="plain" id="liveBtn">ライブ映像を見る</button>
   <div id="liveBox" hidden>
-    <div id="stage"><img id="liveImg" alt="カメラ映像"><div id="zones"></div></div>
+    <div id="stage"><img id="liveImg" alt="カメラ映像"><div id="zones"></div>
+      <svg id="areaSvg" viewBox="0 0 1 1" preserveAspectRatio="none"></svg><div id="areaPts"></div></div>
+    <button class="plain" id="areaEdit" style="margin-top:8px">遊ぶ範囲を囲む</button>
+    <div id="areaTools" hidden>
+      <p class="hint" id="areaHow"></p>
+      <div class="tools">
+        <button class="plain" id="areaUndo">1 つ戻す</button>
+        <button class="plain" id="areaDel">選んだ点を消す</button>
+        <button class="plain" id="areaNew">最初から囲む</button>
+        <button class="plain" id="areaAuto">自動に戻す</button>
+        <button class="plain" id="areaSave">保存する</button>
+        <button class="plain" id="areaCancel">やめる</button>
+      </div>
+    </div>
+    <div id="areaMsg" class="hint"></div>
+    <button class="plain" id="areaGrow" style="margin-top:8px" hidden>届く範囲を広げる（位置合わせ・約 3 分）</button>
     <button class="plain" id="zoneEdit" style="margin-top:8px">禁止エリアを設定する</button>
     <div id="zoneTools" hidden>
       <p class="hint">赤い枠の中（と少し外側）には、遊んでいる間レーザーを当てません。窓・テレビ・鏡・ソファの上などを囲ってください。
@@ -142,7 +172,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
     </div>
     <div id="zoneMsg" class="hint"></div>
     <details>
-      <summary>遊ぶ範囲の設定用（映像をタップして座標を記録）</summary>
+      <summary>座標を調べる（映像をタップして記録。finish_point の設定用）</summary>
       <button class="plain" id="clearPts" style="margin-top:8px">記録をクリア</button>
       <pre id="pts">（まだ記録していません）</pre>
     </details>
@@ -265,6 +295,7 @@ function render() {
   $('needcal').style.display = st.needs_calibration ? 'block' : 'none';
   renderAdjust();
   if (!zoneEditing) drawZones();
+  renderArea();
 
   $('maint').hidden = !st.esp32;
   if (st.esp32) {
@@ -315,7 +346,7 @@ $('toggle').onclick = async () => {
 $('liveBtn').onclick = () => {
   const box = $('liveBox'), img = $('liveImg');
   if (box.hidden) { img.src = '/stream?t=' + Date.now(); box.hidden = false; $('liveBtn').textContent = 'ライブ映像を閉じる'; }
-  else { img.removeAttribute('src'); box.hidden = true; $('liveBtn').textContent = 'ライブ映像を見る'; endZoneEdit(); }
+  else { img.removeAttribute('src'); box.hidden = true; $('liveBtn').textContent = 'ライブ映像を見る'; endZoneEdit(); endAreaEdit(); }
 };
 
 // ---------------------------------------------------------------- 禁止エリア（映像の上の四角。座標は 0〜1 の [左, 上, 右, 下]）
@@ -350,6 +381,7 @@ function stagePos(e) {
   return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
 }
 $('zoneEdit').onclick = () => {
+  endAreaEdit();
   zones = savedZones().map(z => z.slice()); selZone = -1; zoneEditing = true;
   $('stage').classList.add('editing'); $('zoneTools').hidden = false; $('zoneEdit').hidden = true; $('zoneMsg').textContent = '';
   drawZones();
@@ -399,10 +431,148 @@ $('zones').addEventListener('pointermove', e => {
 });
 ['pointerup', 'pointercancel'].forEach(ev => $('zones').addEventListener(ev, () => { drag = null; }));
 
+// ---------------------------------------------------------------- 遊ぶ範囲（映像の上に点を打って囲む。座標は 0〜1 の [横, 縦]）
+let area = [], areaClosed = false, areaEditing = false, selPt = -1, ptDrag = null, areaPast = [], areaGrowing = false;
+const AREA_MAX = 40;
+function areaInfo() { return (st && st.play_area) || { drawn: [], used: [], reach: [], enough: true }; }
+function areaKeep() { areaPast.push([area.map(p => p.slice()), areaClosed]); if (areaPast.length > 100) areaPast.shift(); }
+function areaCrosses(a) {
+  const side = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]), n = a.length;
+  for (let i = 0; i < n; i++) for (let j = i + 2; j < n; j++) {
+    if ((j + 1) % n === i) continue;
+    const p = a[i], q = a[(i + 1) % n], r = a[j], s = a[(j + 1) % n];
+    if (side(p, q, r) * side(p, q, s) < 0 && side(r, s, p) * side(r, s, q) < 0) return true;
+  }
+  return false;
+}
+function drawArea() {
+  const svg = $('areaSvg'), box = $('areaPts'), info = areaInfo();
+  svg.innerHTML = ''; box.innerHTML = '';
+  if (!areaEditing) return;
+  const line = (tag, pts, cls) => {
+    const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    e.setAttribute('points', pts.map(p => p.join(',')).join(' ')); e.setAttribute('class', cls); svg.appendChild(e);
+  };
+  const bad = areaClosed && areaCrosses(area);
+  if (info.reach.length) line('polygon', info.reach, 'reach');
+  if (area.length > 1) line(areaClosed ? 'polygon' : 'polyline', area, 'shape' + (areaClosed ? '' : ' open') + (bad ? ' bad' : ''));
+  area.forEach((p, i) => {
+    const d = document.createElement('div');
+    d.className = 'pt' + (i === selPt ? ' sel' : '') + (!areaClosed && i === 0 ? ' first' : '');
+    d.dataset.i = i; d.style.left = p[0] * 100 + '%'; d.style.top = p[1] * 100 + '%';
+    box.appendChild(d);
+  });
+  $('areaUndo').disabled = !areaPast.length; $('areaDel').disabled = selPt < 0;
+  $('areaNew').disabled = !area.length; $('areaAuto').disabled = !info.drawn.length;
+  $('areaSave').disabled = !areaClosed || bad;
+  $('areaHow').textContent = bad ? '線が交差しています。点を動かして、交差しないようにしてください。'
+    : !areaClosed ? '床の遊ばせたい所を、映像の上でタップして点を打ちながら囲みます。' +
+        (area.length < 3 ? 'まず 3 つ以上の点を打ってください。' : '最初の点（青）をタップすると、囲み終わります。')
+    : '点はドラッグで動かせます。線の近くをタップすると点が増えます。' +
+        (info.reach.length ? '白い点線は、今レーザーが届く所です。' : '') + '人の顔が来る所・窓・鏡は入れないでください。';
+}
+function endAreaEdit() {
+  areaEditing = false; selPt = -1; ptDrag = null;
+  $('stage').classList.remove('drawing'); $('areaTools').hidden = true; $('areaEdit').hidden = false;
+  drawArea(); renderArea();
+}
+function renderArea() {
+  const info = areaInfo(), calibrating = st && st.maintenance && st.maintenance.mode === 'calibrating';
+  $('areaGrow').hidden = areaEditing || !st || st.needs_calibration || !info.drawn.length || info.enough;
+  $('areaGrow').disabled = calibrating;
+  const got = Math.floor((info.covered || 0) * 100) + '%', res = st && st.maintenance && st.maintenance.result;
+  $('areaGrow').textContent = '届く範囲を広げる（今は ' + got + '。位置合わせ・約 3 分）';
+  if (areaGrowing && !calibrating && res) {
+    areaGrowing = false;
+    $('areaMsg').textContent = !res.ok ? '広げられませんでした: ' + res.error
+      : info.enough ? '囲んだ所の全部に、レーザーが届くようになりました。'
+      : '届く範囲が広がりました（囲んだ所の ' + got + '）。まだ足りなければ、もう一度押すとさらに広がります。';
+  }
+}
+$('areaEdit').onclick = () => {
+  endZoneEdit(); $('zoneMsg').textContent = '';
+  area = areaInfo().drawn.map(p => p.slice()); areaClosed = area.length > 2; areaPast = []; selPt = -1; areaEditing = true;
+  $('stage').classList.add('drawing'); $('areaTools').hidden = false; $('areaEdit').hidden = true; $('areaMsg').textContent = '';
+  drawArea(); renderArea();
+};
+$('areaUndo').onclick = () => { if (areaPast.length) { [area, areaClosed] = areaPast.pop(); selPt = -1; drawArea(); } };
+$('areaDel').onclick = () => {
+  if (selPt < 0) return;
+  areaKeep(); area.splice(selPt, 1); selPt = -1;
+  if (area.length < 3) areaClosed = false;
+  drawArea();
+};
+$('areaNew').onclick = () => { if (area.length) areaKeep(); area = []; areaClosed = false; selPt = -1; drawArea(); };
+$('areaCancel').onclick = () => { endAreaEdit(); $('areaMsg').textContent = ''; };
+async function saveArea(list) {
+  try {
+    const r = await post('/api/play-area', { area: list });
+    endAreaEdit(); await refresh();
+    $('areaMsg').textContent = !r.drawn.length ? '自動に戻しました（レーザーが届く所の全体で遊びます）'
+      : st && st.needs_calibration ? '保存しました。レーザーを動かすには、下の「調整」で位置合わせをしてください。'
+      : r.enough ? '保存しました。すぐに反映されます。'
+      : r.covered > 0 ? '保存しました。囲んだ所のうち、今レーザーが届くのは ' + Math.floor(r.covered * 100) + '% です（届く所だけで遊びます）。'
+      : '保存しました。囲んだ所には、まだレーザーが届きません（広げるまで遊びません）。';
+  } catch (e) { $('areaMsg').textContent = '保存できません: ' + e.message; }
+}
+$('areaSave').onclick = () => saveArea(area);
+$('areaAuto').onclick = () => { if (confirm('囲んだ範囲を消して、レーザーが届く所の全体で遊ぶように戻します。よいですか？')) saveArea([]); };
+$('areaGrow').onclick = async () => {
+  if (!confirm('囲んだ所でレーザーを点滅させて、届く範囲を広げます（約 3 分）。\\n猫と人が部屋にいないことを確かめてください。始めますか？')) return;
+  try {
+    await post('/api/calibrate', { area: true });
+    $('areaMsg').textContent = '始めました。進み具合は、下の「調整」に出ます。終わったら、届く範囲が広がります。';
+    $('adjustBox').open = true; await refresh(); areaGrowing = true;
+  } catch (e) { $('areaMsg').textContent = '始められません: ' + e.message; }
+};
+function nearestEdge(x, y) {  // 点を足す所（いちばん近い辺の終わり側の番号）。映像の縦横の比で距離を測る
+  const r = $('stage').getBoundingClientRect(), k = r.height / r.width;
+  let best = area.length, bd = Infinity;
+  area.forEach((a, i) => {
+    const b = area[(i + 1) % area.length], dx = b[0] - a[0], dy = (b[1] - a[1]) * k;
+    const t = clamp(((x - a[0]) * dx + (y - a[1]) * k * dy) / Math.max(dx * dx + dy * dy, 1e-9), 0, 1);
+    const d = Math.hypot(a[0] + t * dx - x, (a[1] - y) * k + t * dy);
+    if (d < bd) { bd = d; best = i + 1; }
+  });
+  return best;
+}
+$('areaPts').addEventListener('pointerdown', e => {
+  if (!areaEditing || ptDrag) return;
+  e.preventDefault();
+  const [x, y] = stagePos(e).map(v => clamp(v, 0, 1)), hit = e.target.closest('.pt');
+  if (hit) {
+    selPt = +hit.dataset.i;
+    ptDrag = { i: selPt, x, y, p: area[selPt].slice(), moved: false, close: !areaClosed && selPt === 0 && area.length > 2 };
+  } else {
+    if (area.length >= AREA_MAX) { $('areaMsg').textContent = '点は ' + AREA_MAX + ' 個までです'; return; }
+    areaKeep();
+    selPt = areaClosed ? nearestEdge(x, y) : area.length;
+    area.splice(selPt, 0, [x, y].map(v => Math.round(v * 1000) / 1000));
+    ptDrag = { i: selPt, x, y, p: area[selPt].slice(), moved: true, close: false };  // 押したまま動かせば、置く所を直せる
+  }
+  $('areaPts').setPointerCapture(e.pointerId);
+  drawArea();
+});
+$('areaPts').addEventListener('pointermove', e => {
+  if (!ptDrag) return;
+  const [x, y] = stagePos(e), dx = x - ptDrag.x, dy = y - ptDrag.y;
+  if (!ptDrag.moved) {
+    if (Math.hypot(dx, dy) < 0.012) return;  // 指の小さなぶれでは動かさない
+    areaKeep(); ptDrag.moved = true;
+  }
+  area[ptDrag.i] = [clamp(ptDrag.p[0] + dx, 0, 1), clamp(ptDrag.p[1] + dy, 0, 1)].map(v => Math.round(v * 1000) / 1000);
+  drawArea();
+});
+$('areaPts').addEventListener('pointerup', () => {
+  if (ptDrag && ptDrag.close && !ptDrag.moved) { areaKeep(); areaClosed = true; selPt = -1; }
+  ptDrag = null; drawArea();
+});
+$('areaPts').addEventListener('pointercancel', () => { ptDrag = null; });
+
 $('liveImg').onclick = e => {
   const r = e.target.getBoundingClientRect();
   pts.push('[' + ((e.clientX - r.left) / r.width).toFixed(3) + ', ' + ((e.clientY - r.top) / r.height).toFixed(3) + ']');
-  $('pts').textContent = 'play_area = [' + pts.join(', ') + ']\\nfinish_point = ' + pts[pts.length - 1];
+  $('pts').textContent = pts.join(', ') + '\\nfinish_point = ' + pts[pts.length - 1];
 };
 $('clearPts').onclick = () => { pts = []; $('pts').textContent = '（まだ記録していません）'; };
 

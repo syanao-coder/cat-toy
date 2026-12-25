@@ -85,7 +85,35 @@ def clamp_to_polygon(p: Point, poly: Polygon, inset: float = 1.0) -> Point:
             best, best_d = q, d
     assert best is not None
     c = centroid(poly)
-    return move_towards(best, c, inset)
+    q = move_towards(best, c, inset)
+    if point_in_polygon(q, poly):
+        return q
+    # へこんだ形では、重心の向きが内側とは限らない。まわりから内側の点を探す
+    for r in (inset, 2 * inset, 4 * inset):
+        for k in range(16):
+            a = math.pi * k / 8
+            q = (best[0] + r * math.cos(a), best[1] + r * math.sin(a))
+            if point_in_polygon(q, poly):
+                return q
+    return best
+
+
+def crosses_itself(poly: Polygon) -> bool:
+    """多角形の辺どうしが交差しているか（となり合う辺は除く）。"""
+
+    def side(a: Point, b: Point, p: Point) -> float:
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+    n = len(poly)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        for j in range(i + 2, n):
+            if (j + 1) % n == i:
+                continue
+            c, d = poly[j], poly[(j + 1) % n]
+            if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0:
+                return True
+    return False
 
 
 def convex_hull(points: Sequence[Point]) -> list[Point]:

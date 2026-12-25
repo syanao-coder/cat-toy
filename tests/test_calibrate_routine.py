@@ -24,11 +24,11 @@ class VirtualRoom(hardware.Camera):
         if self.laser.is_on:
             x, y = project(*floor_point(self.pantilt.pan, self.pantilt.tilt))
             if 0 <= x < 640 and 0 <= y < 480:
-                ys, xs = np.mgrid[0:480, 0:640]
+                x0, y0 = max(int(x) - 12, 0), max(int(y) - 12, 0)  # これより遠くは 1 未満なので、計算しない
+                spot = img[y0 : y0 + 25, x0 : x0 + 25, 2]
+                ys, xs = np.mgrid[y0 : y0 + spot.shape[0], x0 : x0 + spot.shape[1]]
                 g = np.exp(-((xs - x) ** 2 + (ys - y) ** 2) / 8.0) * 150
-                img = img.astype(np.float64)
-                img[:, :, 2] += g
-                img = np.clip(img, 0, 255).astype(np.uint8)
+                spot[:] = np.clip(spot + g, 0, 255).astype(np.uint8)
         return img
 
 
