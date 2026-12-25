@@ -229,3 +229,48 @@ def test_never_lights_the_other_cat():
     assert all(near == 0 for near, _ in results)
     assert all(lit > 400 for _, lit in results)  # それでもちゃんと遊んでいる（知らせないときと同じくらい）
     assert sum(play_with_two_cats(seed, tell=False)[0] for seed in range(4)) > 0  # 知らせなければ照らしてしまう（この試験が効いている）
+
+
+def test_aims_while_confirming_the_cat_and_lights_soon():
+    """猫を確かめている間に消灯したまま向けておき、確かめ終わったらすぐ点ける。"""
+    cfg = PlayConfig(start_delay_s=0.6, start_hits=4)
+    b = PlayBehavior(cfg, AREA, (W, H), rng=random.Random(2))
+    first_aim = lit = None
+    for i in range(200):
+        t = i * DT
+        cat = cat_at((320.0, 260.0), visible_for=t)
+        cat.hits = 1 + int(t / 0.04)
+        cmd = b.step(t, cat)
+        if t < cfg.start_delay_s - 1e-6:
+            assert not cmd.laser_on
+        if cmd.target is not None and first_aim is None:
+            first_aim, aimed = t, cmd.target
+        if cmd.laser_on:
+            lit = t
+            break
+    assert first_aim < 0.1
+    assert first_aim + 0.65 <= lit <= 0.95  # サーボが着くのを待ってから、すぐ
+    assert dist(aimed, cmd.target) < CAT  # 確かめている間に向けた所から始める
+
+
+def test_single_false_detection_does_not_move_servos():
+    b = PlayBehavior(PlayConfig(), AREA, (W, H), rng=random.Random(0))
+    cat = cat_at((320.0, 260.0), visible_for=0.0)
+    cat.hits = 1
+    for i in range(100):
+        cmd = b.step(i * DT, cat)
+        assert cmd.target is None and not cmd.laser_on
+
+
+def test_few_hits_do_not_start_even_after_the_delay():
+    b = PlayBehavior(PlayConfig(start_delay_s=0.6, start_hits=4), AREA, (W, H), rng=random.Random(0))
+    cat = cat_at((320.0, 260.0), visible_for=5.0)
+    cat.hits = 3
+    assert not any(b.step(i * DT, cat).laser_on for i in range(100))
+
+
+def test_does_not_aim_while_a_person_is_seen():
+    b = PlayBehavior(PlayConfig(), AREA, (W, H), rng=random.Random(0))
+    cat = cat_at((320.0, 260.0), visible_for=0.1)
+    cat.hits = 3
+    assert all(b.step(i * DT, cat, person=True).target is None for i in range(50))

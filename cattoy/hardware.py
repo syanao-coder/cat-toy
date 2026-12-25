@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 
 class Camera:
     size: tuple[int, int]
+    frame_interval_s: float = 0.0  # 連続取得中の、映像が届く間隔（分からなければ 0）
 
     def read(self) -> np.ndarray:
         """最新のフレーム（BGR）を返す。"""

@@ -267,8 +267,12 @@ class Esp32Camera(Camera):
 
     def _put(self, jpeg: bytes) -> None:
         with self._cond:
+            now = time.monotonic()
+            gap = now - self._jpeg_t
+            if gap < 0.5:  # つなぎ直したときの間は数えない
+                self.frame_interval_s = 0.9 * self.frame_interval_s + 0.1 * gap if self.frame_interval_s else gap
             self._jpeg = jpeg
-            self._jpeg_t = time.monotonic()
+            self._jpeg_t = now
             self._jpeg_id += 1
             self._cond.notify_all()
 

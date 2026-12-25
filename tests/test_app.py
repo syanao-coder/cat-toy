@@ -130,6 +130,60 @@ def test_standby_detects_slowly_until_cat_appears(sim, monkeypatch):
     assert rec["camera"].streaming_calls[0] is False
 
 
+def test_motion_wakes_detection_between_checks(sim, monkeypatch):
+    """待機中でも、映像に動く物が現れたら、次の確認の時刻を待たずに認識する。"""
+    cfg, rec = sim
+    cfg.runtime.standby_interval_s = 60.0
+    cfg.runtime.standby_check_s = 0.1
+    calls = []
+
+    class Det(FakeDetector):
+        def detect(self, frame):
+            calls.append(time.monotonic())
+            return []
+
+    class Cam(FakeCamera):
+        def read(self):
+            img = super().read()
+            if time.monotonic() - self.t0 > 1.0:
+                x = 100 + int(200 * (time.monotonic() - self.t0 - 1.0))
+                img[200:260, x : x + 60] = 120
+            return img
+
+    monkeypatch.setattr("cattoy.detector.YoloOnnxDetector", Det)
+    cam = Cam(1.6)
+    monkeypatch.setattr(app, "make_camera", lambda *a: cam)
+    with pytest.raises(StopSim):
+        app.run(cfg)
+    assert len([t for t in calls if t < cam.t0 + 1.0]) == 1  # 初めの 1 回だけ
+    assert min(t for t in calls if t > cam.t0 + 1.0) < cam.t0 + 1.35
+
+
+@pytest.mark.parametrize(
+    ("cam", "dark"),
+    [
+        ({"gain": 31, "night": 1, "level": 19, "gain_max": 32, "night_max": 1}, True),  # 明かりのない部屋での実測
+        ({"gain": 31, "night": 0, "level": 19, "gain_max": 32, "night_max": 1}, False),  # まだ露光を延ばせる
+        ({"gain": 31, "night": 1, "level": 45, "gain_max": 32, "night_max": 1}, False),
+        ({"gain": 8, "night": 0, "level": 20, "gain_max": 32, "night_max": 1}, False),
+        (None, False),  # 0.5.x までは分からない
+    ],
+)
+def test_too_dark(cam, dark):
+    assert app.too_dark({"online": True, **({"cam": cam} if cam else {})}, Config().camera.min_level) is dark
+
+
+def test_too_dark_never_lights(sim, monkeypatch):
+    """暗すぎて人も猫も見分けられないときは、検出の結果にかかわらず点けない。"""
+    cfg, rec = sim
+    monkeypatch.setattr(app, "too_dark", lambda *a: True)
+    rec["seconds"] = 1.5
+    with pytest.raises(StopSim):
+        app.run(cfg)
+    assert not any(rec["laser"])
+    assert FakeDetector.calls == 0
+
+
 def test_web_api_toggles(sim):
     cfg, rec = sim
     port = free_port()
