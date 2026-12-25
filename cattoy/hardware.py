@@ -241,10 +241,13 @@ class Laser:
         self.is_on = False
         self._on_since = 0.0
         self._blocked_until = 0.0
+        self.limited = True  # 連続点灯の上限（max_on_s）を使うか。光りっぱなしのモードでは使わない
 
     def set(self, on: bool) -> None:
         now = time.monotonic()
-        if on and self.is_on and now - self._on_since > self.cfg.max_on_s:
+        if not self.limited:
+            self._on_since, self._blocked_until = now, 0.0
+        elif on and self.is_on and now - self._on_since > self.cfg.max_on_s:
             log.warning("連続点灯が %.0f 秒を超えたため 60 秒間消灯します", self.cfg.max_on_s)
             self._blocked_until = now + 60.0
         if now < self._blocked_until:
