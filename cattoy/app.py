@@ -28,10 +28,10 @@ from pathlib import Path
 
 from . import __version__
 from .behavior import Command, Mode, PlayBehavior
-from .calibration import Calibration
+from .calibration import Calibration, reach_polygon
 from .config import Config, is_active_time
-from .area import COVERED, REACH_SHRINK, plan_angles, usable_area
-from .geometry import Point, Rect, rect_near_polygon
+from .area import COVERED, REACH_SHRINK, Target, usable_area
+from .geometry import Point, Rect, expand_rect, rect_near_polygon
 from .hardware import make_camera, make_laser, make_pantilt
 from .motion import MotionGate
 from .roam import Roamer
@@ -94,8 +94,22 @@ def try_load_calibration(cfg: Config, image_size: tuple[int, int]) -> Calibratio
 def play_area(cfg: Config, cal: Calibration, image_size: tuple[int, int]) -> tuple[list[Point], float]:
     """遊ぶ範囲（ピクセル座標の多角形）と、囲んだ所のうちレーザーが届く割合。まったく届かなければ ([], 0.0)。"""
     if not cfg.play.play_area:
-        return cal.default_play_area(), 1.0
-    return usable_area(drawn_area(cfg, image_size), cal, image_size)
+        return reach_polygon(usable_points(cfg, cal), AUTO_SHRINK), 1.0
+    return usable_area(drawn_area(cfg, image_size), reach_of(cfg, cal), image_size, never_lit(cfg, image_size))
+
+
+def usable_points(cfg: Config, cal: Calibration) -> list[tuple[float, float, float, float]]:
+    """位置合わせで測った点のうち、サーボの可動範囲に入る点。
+
+    可動範囲を位置合わせの後で狭めると、その外の点へは向けられず、狙いと違う所（可動範囲の端）を照らしてしまう。
+    """
+    s = cfg.servo
+    return [p for p in cal.points if s.pan_min - 0.5 <= p[2] <= s.pan_max + 0.5 and s.tilt_min - 0.5 <= p[3] <= s.tilt_max + 0.5]
+
+
+def reach_of(cfg: Config, cal: Calibration) -> list[Point]:
+    """レーザーを正しく向けられる範囲（ピクセル座標の多角形）。"""
+    return reach_polygon(usable_points(cfg, cal), REACH_SHRINK)
 
 
 def drawn_area(cfg: Config, image_size: tuple[int, int]) -> list[Point]:
@@ -108,6 +122,11 @@ def no_go_rects(cfg: Config, image_size: tuple[int, int]) -> list[Rect]:
     """禁止エリア（0〜1 の座標）を画像のピクセル座標にする。"""
     w, h = image_size
     return [(x1 * w, y1 * h, x2 * w, y2 * h) for x1, y1, x2, y2 in cfg.play.no_go_zones]
+
+
+def never_lit(cfg: Config, image_size: tuple[int, int]) -> list[Rect]:
+    """遊びの間に光を当てない所（禁止エリアと、そのまわりのよける幅）。"""
+    return [expand_rect(z, cfg.play.no_go_margin * image_size[0]) for z in no_go_rects(cfg, image_size)]
 
 
 def finish_point(cfg: Config, image_size: tuple[int, int]) -> Point | None:
@@ -271,6 +290,8 @@ def limits_of(angles: list[tuple[float, float]]) -> dict[str, float]:
     return dict(zip(SERVO_LIMITS, (round(v, 1) for v in (p1, p2, t1, t2, (p1 + p2) / 2, (t1 + t2) / 2))))
 
 
+LIT_NEAR = 0.1  # 位置合わせで光を当てる所から、画像の幅に対してこの割合より近くに猫や人がいたら、消して待つ
+AUTO_SHRINK = 0.08  # 遊ぶ範囲を囲んでいないときは、届く範囲をこれだけ縮めた所で遊ぶ
 AIM_IDLE_S = 60.0  # 可動範囲の調整で、操作がこれだけないと終了する
 AIM_LASER_S = 20.0  # 調整中のレーザーは、操作がこれだけないと消す
 AIM_HOLD_MAX_S = 900.0  # 向きを止めておける最長の時間
@@ -384,6 +405,14 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
         set_up_play()
 
         roamer = Roamer(size)
+        still, still_lock = StillObjects(cfg.detector.still_after_s), threading.Lock()  # 遊びの見張りと位置合わせの見張りで使う
+
+        def split_still(t: float, frame, found: list[Detection], poly: list[Point] | None) -> tuple[list[Detection], list[Detection]]:
+            """検出を（生き物かもしれない物, 動かない物）に分ける。poly（光を当てる所。なければ全体）のすぐ近くの「人」は、必ず人とみなす。"""
+            with still_lock:
+                live, stills = still.split(t, frame, found)
+            near = [x for x in stills if x.label == "person" and (poly is None or rect_near_polygon(x.box, poly, PERSON_NEAR * size[0]))]
+            return live + near, [x for x in stills if x not in near]
 
         def to_ratio(poly: list[Point]) -> list[list[float]]:
             return [[round(x / size[0], 4), round(y / size[1], 4)] for x, y in poly]
@@ -458,7 +487,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "play_area": {
                     "drawn": cfg.play.play_area,  # 空なら自動
                     "used": to_ratio(p.area) if p else [],
-                    "reach": to_ratio(cal.default_play_area(REACH_SHRINK)) if cal is not None else [],
+                    "reach": to_ratio(reach_of(cfg, cal)) if cal is not None else [],
                     "covered": round(p.covered, 3) if p else 0.0,
                     "enough": bool(p and p.covered >= COVERED),
                 },
@@ -473,16 +502,16 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
         # ---------------------------------------------------------------- 操作画面からの調整
 
         def start_calibration(body: bytes) -> dict:
-            """位置合わせ。{"area": true} なら、囲んだ遊ぶ範囲に届くように、測る角度を決め直して行う。"""
-            angles = None
-            if _json_body(body).get("area"):
+            """位置合わせ。{"area": true} なら、囲んだ遊ぶ範囲に届くように、測る角度を自動で決めて行う。"""
+            by_area = bool(_json_body(body).get("area"))
+            known = list(cal.points) if cal is not None else []
+            target: Target | None = None
+            if by_area:
                 if not cfg.play.play_area:
                     raise ValueError("先に、映像の上で遊ぶ範囲を囲んで保存してください")
-                if cal is None:
-                    raise ValueError("位置合わせの結果がないので、範囲を広げられません。先に「調整」の ① と ② をしてください")
-                angles = plan_angles(
-                    drawn_area(cfg, size), cal, size, cfg.servo.actuation_range, cfg.calibration.grid, no_go_rects(cfg, size)
-                )
+                target = Target(drawn_area(cfg, size), size, cfg.servo.actuation_range, cfg.calibration.grid, never_lit(cfg, size))
+                if known:
+                    target.angles(known)  # 測れない囲み方なら、始める前に断る
             with maint.lock:
                 if maint.mode == "calibrating":
                     raise ValueError("位置合わせはすでに実行中です")
@@ -490,14 +519,20 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 maint.cancel.clear()
             reboots_before = shared.reboot_count
 
-            def watch(frame) -> str | None:
-                """位置合わせの間の見張り。猫や人が映っていれば、その名前を返す。"""
+            def watch(frame, anywhere: bool = False) -> str | None:
+                """位置合わせの間の見張り。光の当たる所の近くに猫や人がいれば、その名前を返す。
+
+                光がどこに写るか分からないとき（anywhere）は、映像のどこにいても返す。カメラとレーザーは隣にあるので、
+                映像の上で離れていれば、光の通り道からも離れている。
+                """
                 if stop.is_set() or maint.cancel.is_set():
                     raise CalibrationAborted("中止しました。前の位置合わせの結果はそのまま残っています")
                 if shared.reboot_count != reboots_before:
                     why = reset_text(shared.reboots[-1]) if shared.reboots else ""
                     raise CalibrationAborted(f"途中で ESP32 が再起動したので、中止しました（{why}）。電源を確認してください")
-                labels = {x.label for x in detector.detect(frame)}
+                lit, near = target.lit if target is not None and not anywhere else [], LIT_NEAR * size[0]
+                live, _ = split_still(time.monotonic(), frame, detector.detect(frame), lit if len(lit) >= 3 else None)
+                labels = {x.label for x in live if len(lit) < 3 or rect_near_polygon(x.box, lit, near)}
                 if "cat" in labels:
                     return "猫"
                 return "人" if "person" in labels and cfg.play.person_safety else None
@@ -507,20 +542,21 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 s = cfg.servo
                 before = {k: getattr(s, k) for k in SERVO_LIMITS}
                 try:
-                    if angles is not None:  # 測っている間だけ仮に広げ、うまくいったら保存する
-                        for k, v in limits_of(angles).items():
-                            setattr(s, k, v)
+                    if by_area:  # 測っている間だけ可動範囲を広げる（どこまで動かすかは target が決める）
+                        s.pan_min = s.tilt_min = 0.0
+                        s.pan_max = s.tilt_max = s.actuation_range
                     try:
                         new_cal = calibrate_with(
                             cfg, camera, laser, pantilt, progress=maint.set_message,
-                            on_frame=preview.update if preview is not None else None, watch=watch, angles=angles,
+                            on_frame=preview.update if preview is not None else None, watch=watch,
+                            target=target, known=known,
+                            watch_search=lambda frame: watch(frame, anywhere=True),
                         )
-                    except BaseException:
+                    finally:
                         for k, v in before.items():
                             setattr(s, k, v)
-                        raise
-                    if angles is not None:
-                        save_ui_settings(cfg, "servo", limits_of(angles))
+                    if by_area:  # 光が写った角度を、そのまま可動範囲にする
+                        save_ui_settings(cfg, "servo", limits_of([p[2:] for p in new_cal.points]))
                     cal = new_cal
                     set_up_play()
                     result = {
@@ -581,6 +617,19 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             pantilt.release()
             return {"ok": True}
 
+        def refresh_area() -> float:
+            """範囲・禁止エリア・可動範囲を変えた後に、遊ぶ範囲を求め直す。囲んだ所のうち届く割合を返す。"""
+            p = play
+            area, covered = play_area(cfg, cal, size) if cal is not None else ([], 0.0)
+            if p is None or not area:
+                set_up_play()
+            else:  # 遊んでいる最中・休憩中でも、続きのまま入れ替える
+                p.covered = covered
+                if area != p.area:
+                    p.area = area
+                    p.behavior.set_area(area)
+            return covered
+
         def save_servo_limits(body: bytes) -> dict:
             data = _json_body(body)
             s = cfg.servo
@@ -593,19 +642,14 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             merged["pan_home"] = (merged["pan_min"] + merged["pan_max"]) / 2
             merged["tilt_home"] = (merged["tilt_min"] + merged["tilt_max"]) / 2
             save_ui_settings(cfg, "servo", merged)
+            refresh_area()
             log.info("操作画面から可動範囲を保存しました: %s", merged)
             return {"ok": True, **merged}
 
         def save_play_area(body: bytes) -> dict:
             """映像の上で囲んだ遊ぶ範囲を保存する。[] なら自動（レーザーが届く範囲の全体）に戻す。"""
             save_ui_settings(cfg, "play", {"play_area": _json_body(body).get("area")})
-            p = play
-            area, covered = play_area(cfg, cal, size) if cal is not None else ([], 0.0)
-            if p is not None and area:  # 遊んでいる最中・休憩中でも、続きのまま入れ替える
-                p.area, p.covered = area, covered
-                p.behavior.set_area(area)
-            else:
-                set_up_play()
+            covered = refresh_area()
             log.info("操作画面から遊ぶ範囲を保存しました（%d 点・届く割合 %.0f%%）", len(cfg.play.play_area), 100 * covered)
             return {"ok": True, "drawn": cfg.play.play_area, "covered": round(covered, 3), "enough": covered >= COVERED}
 
@@ -621,6 +665,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             p = play
             if p is not None:  # 遊んでいる最中でもすぐ反映する
                 p.behavior.set_no_go_zones(no_go_rects(cfg, size))
+                refresh_area()  # 届く割合は、禁止エリアを除いて数える
             log.info("操作画面から禁止エリアを保存しました（%d 個）: %s", len(zones), zones)
             return {"ok": True, "zones": zones}
 
@@ -757,7 +802,6 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
             last = time.monotonic()
             gate = MotionGate()
-            still = StillObjects(cfg.detector.still_after_s)
             checked_at = -1e9  # 待機中に、最後に認識した時刻
             try:
                 while not stop.is_set():
@@ -807,10 +851,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     stills: list[Detection] = []
                     if look:
                         t0 = time.monotonic()
-                        dets, stills = still.split(started, frame, detector.detect(frame) if mode == "standby" else detect_fast(frame))
-                        # 遊ぶ範囲に近い「人」は、動かなくても人として扱う（光の通り道にいるかもしれない）
-                        near = [x for x in stills if x.label == "person" and (p is None or rect_near_polygon(x.box, p.area, PERSON_NEAR * size[0]))]
-                        dets, stills = dets + near, [x for x in stills if x not in near]
+                        found = detector.detect(frame) if mode == "standby" else detect_fast(frame)
+                        dets, stills = split_still(started, frame, found, p.area if p else None)
                         ms = (time.monotonic() - t0) * 1000
                         shared.detect_ms = 0.9 * shared.detect_ms + 0.1 * ms if shared.detect_ms else ms
                         checked_at = started

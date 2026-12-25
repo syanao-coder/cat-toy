@@ -8,12 +8,14 @@ import urllib.error
 import numpy as np
 import pytest
 
-from cattoy.area import AROUND, COVERED, GROW, GROW_MIN, plan_angles, usable_area
+from cattoy.area import AROUND, COVERED, GROW, GROW_MIN, REACH_SHRINK, Target
+from cattoy.area import usable_area as usable
 from cattoy.behavior import Mode, PlayBehavior
-from cattoy.calibration import Calibration, grid_angles
+from cattoy.calibration import Calibration, grid_angles, reach_polygon
 from cattoy.config import PlayConfig, load_full_config
-from cattoy.geometry import move_towards, point_in_polygon
+from cattoy.geometry import move_towards, point_in_polygon, rect_near_polygon
 from test_app_setup import get, post, running  # noqa: F401
+from test_calibrate_routine import quick_dot  # noqa: F401
 from test_behavior import CAT, DT, cat_at
 from test_calibration import H, W, floor_point, project
 
@@ -25,6 +27,14 @@ def measure(angles):
     """その角度で測ったときの位置合わせの結果（写らない角度は飛ばす）。"""
     pts = [(*project(*floor_point(p, t)), p, t) for p, t in angles]
     return Calibration.fit([q for q in pts if 0 <= q[0] < W and 0 <= q[1] < H], SIZE)
+
+
+def usable_area(poly, cal, size, no_go=()):
+    return usable(poly, reach_polygon(cal.points, REACH_SHRINK), size, no_go)
+
+
+def plan_angles(shape, points, no_go=()):
+    return Target(shape, SIZE, 180.0, no_go=no_go).angles(points)
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +81,8 @@ def test_plan_stays_near_the_drawn_shape_and_reaches_it(cal):
     x1, y1, x2, y2 = reach_box(cal)
     shape = box(x1 + 20, y1 + 20, min(x2 + 70, W - 5), y2 - 10)
     assert usable_area(shape, cal, SIZE)[1] < COVERED
-    angles = plan_angles(shape, cal, SIZE, 180.0)
+    target = Target(shape, SIZE, 180.0)
+    angles = target.angles(cal.points)
     assert 60 <= len(angles) <= 160
     lo, hi = np.min(angles, axis=0), np.max(angles, axis=0)
     for k, (a, b) in enumerate(SMALL):
@@ -80,6 +91,7 @@ def test_plan_stays_near_the_drawn_shape_and_reaches_it(cal):
     slack = AROUND * W + 25  # 見積もりのずれの分
     for p, t in angles:
         x, y = project(*floor_point(p, t))
+        assert rect_near_polygon((x, y, x, y), target.lit, 25)  # 光を当てる見込みの所
         assert shape[0][0] - slack <= x <= shape[2][0] + slack and shape[0][1] - slack <= y <= shape[2][1] + slack
     assert usable_area(shape, measure(angles), SIZE)[1] >= COVERED
 
@@ -89,21 +101,37 @@ def test_wide_shape_is_reached_step_by_step(cal):
     got = [usable_area(shape, cal, SIZE)[1]]
     c = cal
     for _ in range(4):
-        c = measure(plan_angles(shape, c, SIZE, 180.0))
+        c = measure(plan_angles(shape, c.points))
         got.append(usable_area(shape, c, SIZE)[1])
         if got[-1] >= COVERED:
             break
     assert got == sorted(got) and got[-1] >= COVERED, got
 
 
-def test_plan_avoids_no_go_zones_and_refuses_far_shapes(cal):
+def test_plan_avoids_no_go_zones(cal):
     x1, y1, x2, y2 = reach_box(cal)
     zone = (x1 + 60, y1 + 40, x1 + 140, y1 + 100)
-    for p, t in plan_angles(box(x1, y1, x2, y2), cal, SIZE, 180.0, no_go=[zone]):
+    for p, t in plan_angles(box(x1, y1, x2, y2), cal.points, no_go=[zone]):
         x, y = project(*floor_point(p, t))
         assert not (zone[0] <= x <= zone[2] and zone[1] <= y <= zone[3])
-    with pytest.raises(ValueError):
-        plan_angles(box(0, 0, 20, 10), cal, SIZE, 180.0)
+    # 囲んだ所のうち、禁止エリアを除いて届いていれば、足りている
+    shape = box(x1 + 20, y1 + 20, x2 + 60, y2 - 10)
+    assert usable_area(shape, cal, SIZE)[1] < COVERED
+    assert usable_area(shape, cal, SIZE, [(x2 - 15, 0, W, H)])[1] >= COVERED
+    with pytest.raises(ValueError, match="禁止エリア"):
+        plan_angles(shape, cal.points, no_go=[(0, 0, W, H)])
+
+
+def test_far_shape_is_approached_step_by_step():
+    """今届く所から離れた所を囲んでも、少しずつ近づいて測れる。"""
+    points = measure(grid_angles((95, 105), (52, 60), 3)).points
+    shape = box(60, 90, 150, 170)
+    for n in range(8):
+        before = usable(shape, reach_polygon(points, REACH_SHRINK), SIZE)[1]
+        if before >= COVERED:
+            break
+        points = points + measure(plan_angles(shape, points)).points
+    assert before >= COVERED and n > 1, (n, before)
 
 
 HOOK = [(80, 80), (560, 80), (560, 420), (380, 420), (380, 220), (260, 220), (260, 420), (80, 420)]  # へこみのある形
@@ -139,7 +167,7 @@ def finished(base):
     raise AssertionError("位置合わせが終わらない")
 
 
-def test_draw_and_grow_from_web(running, tmp_path):  # noqa: F811
+def test_draw_and_grow_from_web(running, quick_dot, tmp_path):  # noqa: F811
     cfg, base, laser, pantilt = running
     cfg.calibration.grid = 6
     st = get(base, "/api/status")
@@ -187,7 +215,7 @@ def test_draw_and_grow_from_web(running, tmp_path):  # noqa: F811
     assert r["enough"] and get(base, "/api/status")["play_area"]["drawn"] == []
 
 
-def test_failed_growth_keeps_servo_limits(running, monkeypatch):  # noqa: F811
+def test_failed_growth_keeps_servo_limits(running, quick_dot, monkeypatch):  # noqa: F811
     cfg, base, laser, pantilt = running
     cfg.calibration.grid = 6
     (cfg.servo.pan_min, cfg.servo.pan_max), (cfg.servo.tilt_min, cfg.servo.tilt_max) = SMALL

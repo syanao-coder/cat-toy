@@ -91,6 +91,28 @@ def test_measure_latency():
     assert not laser.is_on
 
 
+def quick_latency(*a, seen=None, **k):
+    """映像の遅れを測ったことにする。"""
+    if seen is not None:
+        seen.append((320.0, 240.0))
+    return 0.1
+
+
+@pytest.fixture
+def quick_dot(monkeypatch):
+    """光の点の検出を軽いものに替える（本物の検出は、このファイルと test_app_setup.py で確かめている）。"""
+
+    def find(off, on, min_intensity=60, **k):
+        d = np.asarray(on[0], np.int16)[:, :, 2] - np.asarray(off[0], np.int16)[:, :, 2]
+        if d.max() < 60:
+            return None
+        ys, xs = np.nonzero(d > 5)
+        w = d[ys, xs].astype(float)
+        return float((xs * w).sum() / w.sum()), float((ys * w).sum() / w.sum())
+
+    monkeypatch.setattr(calibrate, "find_laser_dot", find)
+
+
 class Visitor:
     """seen 回目の確認から left 回目の手前まで、猫が映っている。映っている間に点灯していないかも見る。"""
 
@@ -135,12 +157,12 @@ def test_waits_while_cat_is_visible(small_room):
     cal = calibrate.calibrate_with(cfg, room, laser, pantilt, progress=messages.append, watch=visitor)
     assert len(cal.points) == 16  # 待ったあと、残りの点もすべて測る
     assert visitor.n > 30 and visitor.lit == 0
-    assert any("猫が映っているので" in m for m in messages)
+    assert any("猫がいるので" in m for m in messages)
 
 
 def test_gives_up_when_cat_stays(small_room):
     cfg, room, laser, pantilt, clock = small_room
-    with pytest.raises(calibrate.CalibrationAborted, match="映り続けている"):
+    with pytest.raises(calibrate.CalibrationAborted, match="いなくならない"):
         calibrate.calibrate_with(cfg, room, laser, pantilt, watch=Visitor(laser, 12, 10**9))
     assert not laser.is_on and not pantilt.attached
     assert not (cfg.base_dir / "calibration.json").exists()
@@ -189,7 +211,7 @@ def test_bad_result_is_not_used(small_room, monkeypatch):
     """狙いと違う所を照らさないよう、誤差の大きい結果は保存も読み込みもしない。"""
     cfg, room, laser, pantilt, clock = small_room
     rng = np.random.default_rng(3)
-    monkeypatch.setattr(calibrate, "measure_latency", lambda *a, **k: 0.1)
+    monkeypatch.setattr(calibrate, "measure_latency", quick_latency)
     monkeypatch.setattr(calibrate, "find_laser_dot", lambda *a, **k: tuple(rng.uniform((0, 0), (640, 480))))
     with pytest.raises(calibrate.CalibrationAborted, match="誤差が大きすぎる"):
         calibrate.calibrate_with(cfg, room, laser, pantilt)
@@ -206,7 +228,7 @@ def test_bad_result_is_not_used(small_room, monkeypatch):
 def test_too_few_points(small_room, monkeypatch):
     cfg, room, laser, pantilt, clock = small_room
     found = iter([(100.0 + k, 100.0) for k in range(5)])
-    monkeypatch.setattr(calibrate, "measure_latency", lambda *a, **k: 0.1)
+    monkeypatch.setattr(calibrate, "measure_latency", quick_latency)
     monkeypatch.setattr(calibrate, "find_laser_dot", lambda *a, **k: next(found, None))
     with pytest.raises(calibrate.CalibrationAborted, match="5 か所でしか"):
         calibrate.calibrate_with(cfg, room, laser, pantilt)
