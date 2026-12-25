@@ -106,15 +106,16 @@ class PlayConfig:
     lost_timeout_s: float = 4.0  # 猫を見失ってこの秒数でレーザー停止
     reset_after_s: float = 300.0  # 猫がこの秒数いなければ遊んだ時間をリセット
     active_hours: str = "07:00-23:00"  # 動作する時間帯。空文字なら常時
-    person_safety: bool = True  # 人を検出している間はレーザー消灯
+    person_safety: bool = True  # 人を検出している間はレーザー消灯（操作画面で切り替えられる）
     # 光りっぱなし: 猫や人の判定を使わず、点けたまま動かし続ける（遊ぶ範囲・禁止エリア・動作時間帯だけ守る）。操作画面で切り替えられる
     always_on: bool = False
 
     # --- 距離（猫の体長を 1 とした倍率）---
-    keepout_margin: float = 0.35  # 猫の外接矩形をこれだけ広げた範囲にはレーザーを当てない
-    lead_distance: float = 1.6  # 走っている猫の前方どれだけ先に置くか
-    lure_distance: float = 2.0  # 止まっている猫の前方どれだけ先で誘うか
-    dart_distance: float = 3.0  # 素早く逃げるときの距離
+    keepout_margin: float = 0.35  # 猫の外接矩形をこれだけ広げた範囲には、レーザーから近づかない（飛びつかれたら、点けたまま逃げる）
+    lead_distance: float = 1.5  # 走っている猫の前方どれだけ先に置くか
+    lure_distance: float = 1.5  # 止まっている猫の前方どれだけ先で誘うか
+    dart_distance: float = 2.0  # 素早く逃げるときの距離
+    stray_distance: float = 2.4  # 猫からこれより離れたら、待つか近くへ戻る（猫を置いていかない）
     wiggle_amplitude: float = 0.25  # その場でちょろちょろ動く振幅
 
     # --- 速さ（体長/秒）---
@@ -297,7 +298,7 @@ def normalize_area(raw: Any) -> list[list[float]]:
 # 操作画面から変えてよい設定（セクション → 項目）
 UI_EDITABLE = {
     "servo": ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home"),
-    "play": ("always_on", "play_area", "no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
+    "play": ("always_on", "person_safety", "play_area", "no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
 }
 
 
@@ -332,6 +333,7 @@ def _yes_no(raw: Any) -> bool:
 # 保存・読み込みのときに値を確かめる関数（ないものは今の値と同じ型に変えるだけ）
 _UI_CHECK = {
     ("play", "always_on"): _yes_no,
+    ("play", "person_safety"): _yes_no,
     ("play", "play_area"): normalize_area,
     ("play", "no_go_zones"): normalize_zones,
     ("play", "active_hours"): normalize_hours,

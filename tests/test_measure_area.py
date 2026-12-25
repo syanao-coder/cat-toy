@@ -9,6 +9,7 @@ import pytest
 from cattoy import app, calibrate
 from cattoy.area import COVERED, REACH_SHRINK, Target, usable_area
 from cattoy.calibration import grid_angles, reach_polygon
+from cattoy.config import load_full_config
 from cattoy.geometry import dist, point_in_rect
 from cattoy.tracker import Detection
 from test_app_setup import NoCat, get, post, running  # noqa: F401
@@ -130,6 +131,27 @@ def test_only_people_near_the_light_stop_it(running, monkeypatch, person, blocke
     assert st["maintenance"]["result"]["ok"] is not blocked, st["maintenance"]["result"]
     if blocked:
         assert "いなくならない" in st["maintenance"]["result"]["error"]
+
+
+def test_people_do_not_stop_it_when_turned_off(running, monkeypatch):  # noqa: F811
+    """「人がいる間は消す」を切っていれば、囲んだ所に人がいても測る。光を探す間だけは、必ず待つ。"""
+    cfg, base, laser, pantilt = running
+    cfg.calibration.grid = 6
+    assert get(base, "/api/status")["person_safety"] is True
+    assert post(base, "/api/person-safety", {"on": False}) == {"ok": True, "person_safety": False}
+    with pytest.raises(urllib.error.HTTPError):
+        post(base, "/api/person-safety", {"on": "no"})
+    monkeypatch.setattr(NoCat, "detect", lambda self, frame: [Detection("person", 0.9, (300, 150, 460, 330))])
+    monkeypatch.setattr(calibrate, "CLEAR_TIMEOUT_S", 0.5)
+    post(base, "/api/play-area", {"area": ratio(box(180, 180, 460, 380))})
+    post(base, "/api/calibrate", {"area": True})  # 位置合わせの結果がまだないので、光を探すところから
+    assert "いなくならない" in finished(base)["maintenance"]["result"]["error"]
+    (cfg.servo.pan_min, cfg.servo.pan_max), (cfg.servo.tilt_min, cfg.servo.tilt_max) = (80, 100), (48, 58)
+    post(base, "/api/calibrate")
+    assert finished(base)["maintenance"]["result"]["ok"]
+    post(base, "/api/calibrate", {"area": True})
+    assert finished(base)["maintenance"]["result"]["ok"]
+    assert load_full_config(cfg.base_dir / "config.toml", environ={}).play.person_safety is False
 
 
 def test_still_lookalike_does_not_block(running, monkeypatch):  # noqa: F811
