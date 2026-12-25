@@ -11,6 +11,7 @@
 //   :80/reboot  POST   再起動する
 //   :80/wifi    POST   Wi-Fi の SSID・パスワードを変えて再起動する（ssid=...&pass=...）
 //   :80/motion  POST   サーボの動かし方を変えて保存する（speed=<us/秒>&accel=<us/秒^2>。小さいほど静かでゆっくり）
+//   :80/camera  POST   カメラの暗い所での動かし方を変えて保存する（gain=<感度の上限>&night=<露光を延ばす段階>&quality=<画質>）
 //   ArduinoOTA         Arduino IDE の「ネットワークポート」から直接書き込むこともできる
 //   新しいファームウェアが起動に失敗したら（1 分以内にネットワークにつながらない・3 回起動しても確定できない）、自動で前の版に戻る。
 //   Wi-Fi に 3 分つながらなければ、設定用のアクセスポイント「cattoy-setup」を出す。
@@ -25,6 +26,8 @@
 //
 // サーボ: 指示された角度へ、速さと加速度を抑えて近づける（servo_motion.h）。電流の山と音を抑えるため。
 //         動かし始めるときは、2 つのサーボの動き出しをずらす。
+// 暗い部屋: カメラ（OV2640）は、部品の初期設定のままだと感度が 2 倍で頭打ちになり、暗い部屋が黒くつぶれる。
+//         上限を CAM_GAIN 倍まで上げ、それでも足りないときだけ露光を延ばす（1 秒あたりの枚数は減る）。明るくなれば戻す。
 // 再起動の記録: 前回の再起動の理由（電圧の低下・電源の瞬断・暴走など）と、直前にサーボが動いていたかを /status に出す。
 //
 // 対象ボード: ESP32-S3-WROOM-1 N16R8 のカメラ付きボード（Freenove ESP32-S3-WROOM CAM 互換の配置）
@@ -37,6 +40,7 @@
 #include <Update.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <lwip/sockets.h>
 
 #include "driver/ledc.h"
 #include "esp_camera.h"
@@ -48,7 +52,7 @@
 #include "servo_motion.h"
 #include "secrets.h"  // secrets.example.h をコピーして作る（Wi-Fi の SSID・パスワードなど）
 
-#define FW_VERSION "0.5.2"
+#define FW_VERSION "0.6.0"
 
 // NAS が書き込む前に「このリポジトリのファームウェアか」「版とビルド日時」を確かめるための目印。消さないこと。
 // （目印のないファームウェアには遠隔更新や自動の巻き戻しが入っておらず、書き込むと設置したまま戻せなくなるため）
@@ -114,6 +118,15 @@ extern "C" const char CATTOY_FW_TAG[] = "CATTOY_FW|" FW_VERSION "|" __DATE__ " "
 #define SERVO_SETTLE_MS 700       // パルスを出し始めてからこの間は、向きが定まらないのでレーザーを点けない
 #define LASER_AIM_US 45           // 狙いからこれ以上（45us = 4°）離れている間は、レーザーを点けない（移動の途中を照らさない）
 
+// 暗い部屋でのカメラの設定（:80/camera で変えて保存できる）
+#define CAM_GAIN 32               // 感度の上限（2・4・8・16・32・64・128 倍）。上げるほど明るく、ざらつきも増える
+#define CAM_NIGHT 1               // 感度を上限まで上げても足りないとき、露光を延ばす段階（0 = 延ばさない、1 = 2 倍まで、2 = 4 倍まで）
+#define CAM_QUALITY 12            // JPEG の画質（小さいほどきれいで重い）
+#define CAM_NOISY_QUALITY 20      // 感度が 8 倍以上のときの画質。ざらつきで 1 枚が大きくなり、届くのが遅れるため
+#define CAM_FRAME_LINES 672       // 1 枚の行数。この行数を足すごとに、露光できる時間が 1 枚分延びる
+#define CAM_DARK_LEVEL 40         // 画面の平均の明るさがこれより暗ければ、露光を延ばす
+#define CAM_CHECK_MS 500          // 明るさを確かめる間隔
+
 #define UDP_PORT 4210
 #define LASER_TIMEOUT_MS 300
 #define SERVO_TIMEOUT_MS 3000
@@ -161,6 +174,9 @@ static bool newFirmware = false;             // 書き換え直後の試運転�
 static bool idfPendingVerify = false;        // ブートローダーの自動ロールバックが有効な環境での「確認待ち」状態
 static bool wired = false;                   // 有線 LAN（W5500）でつながっている
 static bool cameraOk = false;                // 起動のとき、カメラの初期化ができた
+static int camGainMax = CAM_GAIN, camNightMax = CAM_NIGHT, camQuality = CAM_QUALITY;
+static volatile bool camChanged = true;      // 設定をカメラに書き直す
+static volatile int camGain = 0, camNight = 0, camLevel = 0;  // 今の感度（倍）、露光を延ばしている段階、画面の明るさ（0〜255）
 static Preferences prefs;
 static String wifiSsid, wifiPass;
 
@@ -400,6 +416,7 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            "\"moving\":%d,\"speed\":%d,\"accel\":%d,\"phase\":%d,"
            "\"reset\":\"%s\",\"boots\":%lu,\"brownouts\":%lu,\"crashes\":%lu,\"power_ons\":%lu,"
            "\"last\":{\"known\":%d,\"planned\":%d,\"uptime_s\":%lu,\"servo\":%d,\"moving\":%d,\"laser\":%d},"
+           "\"cam\":{\"gain\":%d,\"night\":%d,\"level\":%d,\"gain_max\":%d,\"night_max\":%d,\"quality\":%d},"
            "\"reset_code\":%d,\"crash\":%s}",
            FW_VERSION, __DATE__, __TIME__, running ? running->label : "?", millis() / 1000, wired ? "eth" : "wifi",
            wired ? 0 : WiFi.RSSI(), wired ? "" : wifiSsid.c_str(), netIp().toString().c_str(), netMac().c_str(), laserOn ? 1 : 0, servoOn ? 1 : 0,
@@ -411,7 +428,8 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            resetName(resetReason), (unsigned long)bootCount, (unsigned long)brownoutCount, (unsigned long)crashCount,
            (unsigned long)powerOnCount, lastState.magic ? 1 : 0, lastState.flags & F_PLANNED ? 1 : 0,
            (unsigned long)lastState.uptimeS, lastState.flags & F_SERVO ? 1 : 0, lastState.flags & F_MOVING ? 1 : 0,
-           lastState.flags & F_LASER ? 1 : 0, (int)resetReason, crashJson);
+           lastState.flags & F_LASER ? 1 : 0,
+           camGain, camNight, camLevel, camGainMax, camNightMax, camQuality, (int)resetReason, crashJson);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -421,6 +439,9 @@ static esp_err_t streamHandler(httpd_req_t *req) {
   if (!cameraOk) return replyNoCamera(req);
   httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  // 1 枚の最後の端数を、相手の返事を待たずにすぐ送る（待つと 1 枚ごとに約 40 ms 遅れることがある）
+  int nodelay = 1;
+  setsockopt(httpd_req_to_sockfd(req), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
   streamClients++;
   char part[96];
   esp_err_t res = ESP_OK;
@@ -601,6 +622,26 @@ static esp_err_t motionHandler(httpd_req_t *req) {
   return reply(req, "200 OK", "OK");
 }
 
+// カメラの暗い所での動かし方を変えて保存する。送られた項目だけを変える
+static esp_err_t cameraHandler(httpd_req_t *req) {
+  if (!authorized(req)) return reply(req, "403 Forbidden", "key が違います");
+  String body;
+  if (!readForm(req, body)) return reply(req, "400 Bad Request", "gain=...&night=...&quality=... を送ってください");
+  String g = formValue(body, "gain"), n = formValue(body, "night"), q = formValue(body, "quality");
+  int gain = g.length() ? g.toInt() : camGainMax, night = n.length() ? n.toInt() : camNightMax;
+  int quality = q.length() ? q.toInt() : camQuality;
+  if (gain < 2 || gain > 128 || (gain & (gain - 1)) || night < 0 || night > 2 || quality < 8 || quality > 40)
+    return reply(req, "400 Bad Request", "gain は 2・4・8…128、night は 0〜2、quality は 8〜40 で指定してください");
+  camGainMax = gain;
+  camNightMax = night;
+  camQuality = quality;
+  prefs.putInt("camgain", gain);
+  prefs.putInt("camnight", night);
+  prefs.putInt("camqual", quality);
+  camChanged = true;
+  return reply(req, "200 OK", "OK");
+}
+
 static esp_err_t wifiHandler(httpd_req_t *req) {
   if (!authorized(req)) return reply(req, "403 Forbidden", "key が違います");
   String body;
@@ -657,6 +698,7 @@ static void startHttp() {
     registerUri(ctrlHttpd, "/coredump", HTTP_POST, coredumpHandler);
     registerUri(ctrlHttpd, "/wifi", HTTP_POST, wifiHandler);
     registerUri(ctrlHttpd, "/motion", HTTP_POST, motionHandler);
+    registerUri(ctrlHttpd, "/camera", HTTP_POST, cameraHandler);
   }
   // 映像は 1 本の接続が送り続けるので、静止画・状態とは別のサーバーにする
   config.server_port = 81;
@@ -700,6 +742,60 @@ static bool startCamera() {
     return false;
   }
   return true;
+}
+
+// OV2640 のレジスタ（0x1NN = センサー側、0x0NN = 画像処理側）
+#define OV_GAIN 0x100
+#define OV_COM9 0x114       // 上の 3 ビットが感度の上限（2 倍〜128 倍）
+#define OV_ADDVSL 0x12d     // 1 枚に足す行数（下位・上位）。足した分だけ露光を長くできる
+#define OV_ADDVSH 0x12e
+#define OV_YAVG 0x12f       // 画面の平均の明るさ
+
+static int gainTimes(int reg) {  // 感度のレジスタの値 → 倍率
+  float g = 1 + (reg & 15) / 16.0f;
+  for (int b = 4; b < 8; b++)
+    if (reg >> b & 1) g *= 2;
+  return lroundf(g);
+}
+
+// 部屋の明るさに合わせて、感度の上限・露光・画質を決める。loop() から呼ぶ。
+// 感度はカメラが上限の範囲で自動で決める。ここでは、上限まで上げても暗いときに露光を延ばし、余ってきたら戻す
+static void tuneCamera() {
+  static unsigned long checkedAt = 0;
+  static int darkCount = 0, brightCount = 0, quality = 0;
+  if (!cameraOk || updating || millis() - checkedAt < CAM_CHECK_MS) return;
+  checkedAt = millis();
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s || s->id.PID != OV2640_PID) return;  // レジスタの番地が違うので、ほかのカメラには触らない
+  int night = camNight;
+  if (camChanged) {
+    camChanged = false;
+    int k = 0;
+    while ((2 << k) < camGainMax) k++;
+    s->set_reg(s, OV_COM9, 0xe0, k << 5);
+    night = min(night, camNightMax);
+    quality = 0;  // 書き直す
+    darkCount = brightCount = 0;
+  }
+  int gain = s->get_reg(s, OV_GAIN, 0xff), level = s->get_reg(s, OV_YAVG, 0xff);
+  if (gain < 0 || level < 0) return;  // 読めなかった
+  camGain = gainTimes(gain);
+  camLevel = level;
+  bool full = camGain * 10 >= min(camGainMax, 32) * 9;  // カメラの感度は、上限を上げても約 31 倍まで
+  darkCount = full && level < CAM_DARK_LEVEL ? darkCount + 1 : 0;
+  brightCount = camGain * 4 <= constrain(camGainMax, 4, 32) ? brightCount + 1 : 0;  // 露光を半分に戻しても、感度 2 倍で補える
+  if (darkCount >= 4 && night < camNightMax) night++, darkCount = 0;
+  if (brightCount >= 4 && night > 0) night--, brightCount = 0;
+  static int written = -1;
+  if (night != written) {
+    int lines = ((1 << night) - 1) * CAM_FRAME_LINES;
+    s->set_reg(s, OV_ADDVSL, 0xff, lines & 0xff);
+    s->set_reg(s, OV_ADDVSH, 0xff, lines >> 8);
+    written = camNight = night;
+  }
+  // 境目で何度も切り替わらないよう、8 倍で切り替え、4 倍で戻す
+  int q = camGain >= 8 ? max(camQuality, CAM_NOISY_QUALITY) : camGain <= 4 || quality == 0 ? camQuality : quality;
+  if (q != quality) s->set_quality(s, quality = q);
 }
 
 // Arduino の既定では起動するとすぐ「この版で確定」になる。確定をネットワークにつながった後まで遅らせる
@@ -813,6 +909,9 @@ void setup() {
   prefs.begin("cattoy", false);
   recordReset();
   readCrash();
+  camGainMax = prefs.getInt("camgain", CAM_GAIN);
+  camNightMax = prefs.getInt("camnight", CAM_NIGHT);
+  camQuality = prefs.getInt("camqual", CAM_QUALITY);
   servoSpeed = constrain(prefs.getFloat("speed", SERVO_SPEED_US), (float)SERVO_SPEED_MIN, (float)SERVO_SPEED_MAX);
   servoAccel = constrain(prefs.getFloat("accel", SERVO_ACCEL_US), (float)SERVO_ACCEL_MIN, (float)SERVO_ACCEL_MAX);
   idfPendingVerify = isNewFirmware();
@@ -874,6 +973,7 @@ void loop() {
   pollUdp();
   stepServos();
   applyLaser();
+  tuneCamera();
 
   // カメラなしで動いているときは、ときどき再起動して試し直す（書き換え中と、サーボ・レーザーを動かしている間は待つ）
   if (!cameraOk && !updating && !servoOn && !laserOn && millis() > CAMERA_RETRY_MS) restartNow();
