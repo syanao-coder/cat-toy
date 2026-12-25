@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 
 import numpy as np
@@ -16,18 +17,23 @@ import numpy as np
 from .area import Points, Target
 from .calibration import Calibration, PolyMap, dot_score, find_laser_dot, grid_angles
 from .config import Config
+from .geometry import Point, dist
 from .hardware import Camera, Laser, PanTilt, make_camera, make_laser, make_pantilt
 
 log = logging.getLogger(__name__)
 
 CLEAR_HOLD_S = 8.0  # 猫や人が見えなくなってから、この秒数たったら再開する（部屋にいる人の検出は、最長 7 秒ほど途切れる）
 CLEAR_TIMEOUT_S = 150.0  # 猫や人がこれだけいなくならなければ、位置合わせをやめる（動かない見間違いは 120 秒で除かれるので、それより長く）
+SPOT_HOLD_S = 1.0  # 光が当たる所のすぐそばだけを見張るときは、これだけ空いていれば点ける
+BLOCKED_S = 40.0  # 残りの点が全部、猫や人のそばになったとき、どくのを待つ時間。過ぎたら、その点は測らずに進む
 FRAMES_OFF, FRAMES_ON = 2, 3  # 1 点ごとに撮る枚数（消灯は点灯の前と後にこの枚数ずつ。暗い映像のざらつきを点と間違えないため）
 FIRST_LOOK_S = 1.0  # 映像の遅れがまだ分からないとき、点灯・消灯が映像に出るまで待つ時間
 
 # 映像の上で囲んだ範囲に届くように測るとき
 ROUNDS = 8  # 測り足す回数の上限（1 回ごとに、測れた所から外側の角度を見積もり直す）
 MOVED = 0.12  # 前の位置合わせから見積もった所と、画像の幅に対してこれ以上ずれて写ったら、前の結果は使わない（台やカメラが動いた）
+RECHECK, RECHECK_TRIES = 4, 12  # 前の点が今も合うかを確かめるために、写るまで照らす点の数と、試す回数の上限
+SAME = 0.02  # 前の位置合わせとのずれが、画像の幅に対してこれ以下なら、測れなかった所を前の点で補ってよい
 SEARCH_STEP, SEARCH_REACH = 15.0, 45.0  # 光が写る向きを探すとき、待機の向きからこの間隔（度）で、ここまで離れた所を照らす
 AROUND_STEP = 5.0  # 光が見つかったら、そのまわりをこの間隔（度）で測って、角度と映像の対応の見当を付ける
 
@@ -67,6 +73,7 @@ def calibrate_with(
     target: Target | None = None,
     known: Points | None = None,
     watch_search: Callable[[np.ndarray], str | None] | None = None,
+    watch_spot: Callable[[np.ndarray, Point], str | None] | None = None,
 ) -> Calibration:
     """つながっている機器で測って calibration.json に保存する（操作画面からも使う）。
 
@@ -75,6 +82,8 @@ def calibrate_with(
     target: 映像の上で囲んだ所。届くまで、角度を見積もっては測り足す。なければ、サーボの可動範囲を格子状に 1 回測る。
     known: 前の位置合わせの点。なければ（または今と合わなければ）、光が写る向きを探すところから始める。
     watch_search: 光がどこに写るか分からない間の watch（なければ watch と同じ）。
+    watch_spot: target があるときの watch。画像と、これから光を当てる所（ピクセル座標）を渡すと、そのそばにいる猫や人の名前を返す。
+                いれば、そこは後回しにして、空いている所から測る。
     """
     probe = _Probe(cfg, camera, laser, pantilt, progress or (lambda msg: None), on_frame, watch)
     s = cfg.servo
@@ -87,6 +96,7 @@ def calibrate_with(
                 raise CalibrationAborted(NOT_SEEN)
             probe.sweep(angles)
         else:
+            probe.watch_spot, probe.spot_of = watch_spot, target.spot
             _measure_target(probe, target, known or [], watch_search or watch)
         return _finish(cfg, camera, probe)
     finally:
@@ -99,6 +109,9 @@ NOT_SEEN = (
 )
 
 
+STAYING = "猫や人がいなくならないので、中止しました。いないときにやり直してください"
+
+
 def _measure_target(
     probe: "_Probe", target: Target, known: Points, watch_search: Callable[[np.ndarray], str | None] | None
 ) -> None:
@@ -106,9 +119,9 @@ def _measure_target(
     if not (known and probe.start(target.angles(known)) and probe.agrees_with(known)):
         if known:
             log.info("前の位置合わせと合わないので、光が写る向きを探します")
-        watch, probe.watch = probe.watch, watch_search
+        (watch, probe.watch), (watch_spot, probe.watch_spot) = (probe.watch, watch_search), (probe.watch_spot, None)
         known = probe.search()
-        probe.watch = watch
+        probe.watch, probe.watch_spot = watch, watch_spot
         probe.points, probe.tried = [], []  # 見当を付けるための点。囲んだ所の外にもあるので、結果には入れない
     corners = 0
     for n in range(ROUNDS):
@@ -126,8 +139,49 @@ def _measure_target(
                 break
         found = len(probe.points)
         probe.sweep(todo, f"（{n + 1} 回目）" if n else "")
-        if len(probe.points) == found and not corners:  # 広げた先には写らなかった
+        if n == 0 and probe.missed:  # 猫が動いた瞬間などに見落とすことがあるので、写らなかった所はもう一度だけ測る
+            again, probe.missed = probe.missed, []
+            probe.sweep(again, "（写らなかった所をもう一度）")
+        if len(probe.points) == found and not corners and not probe.skipped:  # 広げた先には写らなかった
             break
+    if probe.skipped:  # 猫や人のそばで飛ばした所を、最後にもう一度だけ試す
+        again, probe.skipped = probe.skipped, []
+        probe.sweep(again, "（残り）")
+    if probe.skipped:
+        probe.points += _still_valid(probe, target, known)
+
+
+def _still_valid(probe: "_Probe", target: Target, known: Points) -> Points:
+    """猫のそばで測れなかった所を補う、前の位置合わせの点。
+
+    猫から離れた前の点をいくつか照らし、同じ所に写ることを確かめてから使う。写る所が違えば（台が動いたなど）使わない。
+    """
+    probe.skipped = []
+    old = target.near_points(known)
+    angles = target.may_light(old)
+    was = {(p[2], p[3]): p[:2] for p in old}
+    offs: list[float] = []
+    tries = 0
+    for angle in [q for i in range(RECHECK) for q in angles[i::RECHECK]]:  # 片寄らないよう、飛び飛びに
+        if len(offs) >= RECHECK or tries >= RECHECK_TRIES:
+            break
+        spot = target.spot(angle)
+        if probe.near_spot(probe.camera.read_fresh().copy(), spot):
+            continue
+        probe.report("前の位置合わせが今も合うか、確かめています")
+        dot = probe.look(*angle, spot)
+        tries += 1
+        if dot is not None:
+            offs.append(dist(dot, was[angle]))
+    if len(offs) < RECHECK:
+        log.info("前の位置合わせが今も合うか確かめられないので、使いません（写った点 %d）", len(offs))
+        return []
+    off = float(np.median(offs))
+    log.info("前の位置合わせの点とのずれ: %.0f px", off)
+    if off > SAME * probe.camera.size[0]:
+        return []
+    fresh = set(probe.untried([(p[2], p[3]) for p in old], 1.5))
+    return [p for p in old if (p[2], p[3]) in fresh]
 
 
 class _Probe:
@@ -136,22 +190,35 @@ class _Probe:
     def __init__(self, cfg: Config, camera: Camera, laser: Laser, pantilt: PanTilt, report, on_frame, watch):
         self.cfg, self.camera, self.laser, self.pantilt = cfg, camera, laser, pantilt
         self.report, self.on_frame, self.watch = report, on_frame, watch
+        self.watch_spot: Callable[[np.ndarray, Point], str | None] | None = None
+        self.spot_of: Callable[[tuple[float, float]], Point | None] = lambda angle: None  # 光が写る見込みの所
+        self.missed: list[tuple[float, float]] = []  # 照らしたが、光が写らなかった角度
+        self.skipped: list[tuple[float, float]] = []  # 猫や人がどかないので、飛ばした角度
         self.points: list[tuple[float, float, float, float]] = []
         self.tried: list[tuple[float, float]] = []
         self.latency: float | None = None
         self.first: tuple[float, float, float, float] | None = None  # 映像の遅れを測ったときに写った点
         self.last_frame: np.ndarray | None = None
+        self.blocked_by: str | None = None  # look() で、そばにいて点けなかった猫や人
 
     def clear_frame(self) -> np.ndarray:
         """猫や人が映っていない、消灯中の画像を撮る。"""
         return wait_until_clear(self.camera, self.watch, self.report)
 
-    def _measure_latency(self) -> tuple[float, float] | None:
+    def near_spot(self, frame: np.ndarray, spot: Point | None) -> str | None:
+        """これから光を当てる所のそばに、猫や人がいるか。"""
+        return self.watch_spot(frame, spot) if self.watch_spot is not None and spot is not None else None
+
+    def _measure_latency(self, spot: Point | None = None) -> tuple[float, float] | None:
         """今の向きで映像の遅れを測る。光が写った所を返す（写らなければ None）。"""
         seen: list[tuple[float, float]] = []
-        self.latency = measure_latency(
-            self.camera, self.laser, self.cfg.calibration.min_dot_intensity, clear=self.clear_frame, seen=seen
-        )
+
+        def clear() -> np.ndarray:
+            if self.watch_spot is None or spot is None:
+                return self.clear_frame()
+            return wait_until_clear(self.camera, lambda f: self.near_spot(f, spot), self.report, SPOT_HOLD_S)
+
+        self.latency = measure_latency(self.camera, self.laser, self.cfg.calibration.min_dot_intensity, clear=clear, seen=seen)
         if self.latency is None:
             return None
         log.info("映像の遅れ: %.0f ms", self.latency * 1000)
@@ -160,15 +227,39 @@ class _Probe:
     def start(self, angles: Sequence[tuple[float, float]]) -> bool:
         """映像の遅れを測る。光が写らなければ False。"""
         self.report("映像の遅れを測っています")
-        for k in (4, 2, 6, 1, 7):  # 範囲の真ん中から。家具の陰などで写らなければ、別の向きで試す
-            pan, tilt = angles[len(angles) * k // 8]
+        waiting = None
+        # 範囲の真ん中から。家具の陰などで写らなければ、別の向きで 5 回まで試す
+        left = deque(dict.fromkeys([angles[len(angles) * k // 8] for k in (4, 2, 6, 1, 7)] + list(angles)))
+        blocked = tries = 0
+        while left and tries < 5:
+            pan, tilt = left.popleft()
+            spot = self.spot_of((pan, tilt))
+            who = self.near_spot(self.camera.read_fresh().copy(), spot)
+            if who:  # 猫のそばは後回し
+                left.append((pan, tilt))
+                blocked += 1
+                if blocked >= len(left):
+                    waiting = waiting or time.monotonic()
+                    if not self._wait_for(who, len(left), waiting, CLEAR_TIMEOUT_S):
+                        raise CalibrationAborted(STAYING)
+                continue
+            blocked = 0
+            tries += 1
             self.pantilt.move(pan, tilt)
             time.sleep(1.0)
-            at = self._measure_latency()
+            at = self._measure_latency(spot)
             if at is not None:
                 self.first = (*at, pan, tilt)
                 return True
         return False
+
+    def _wait_for(self, who: str, left: int, since: float, limit: float) -> bool:
+        """残りが全部、猫や人のそばなので、少し待つ。limit 秒を超えたら False を返す。"""
+        if time.monotonic() - since > limit:
+            return False
+        self.report(f"残り {left} か所のそばに{who}がいるので、どくのを待っています")
+        time.sleep(0.3)
+        return True
 
     def agrees_with(self, known: Points) -> bool:
         """最初に写った所が、前の位置合わせから見積もった所と合うか。"""
@@ -214,8 +305,11 @@ class _Probe:
         miss = np.linalg.norm(PolyMap.fit(p[:, 2:], p[:, :2], 1).apply(p[:, 2:]) - p[:, :2], axis=1)
         return float(miss.max()) < 0.05 * self.camera.size[0] and float(np.ptp(p[:, :2], axis=0).max()) > 10
 
-    def look(self, pan: float, tilt: float) -> tuple[float, float] | None:
-        """この角度で照らして、光が写った所を返す（写らなければ None）。"""
+    def look(self, pan: float, tilt: float, spot: Point | None = None) -> tuple[float, float] | None:
+        """この角度で照らして、光が写った所を返す（写らなければ None）。
+
+        spot（光が写る見込みの所）のそばに猫や人がいれば、点けずに blocked_by へ名前を入れて None を返す。
+        """
         c = self.cfg.calibration
         if self.latency is None:
             settle = shown = FIRST_LOOK_S
@@ -223,9 +317,17 @@ class _Probe:
             settle = max(c.settle_s, self.latency + 0.2)  # 遅れがあると、前の点灯が次の「消灯」画像に写り込むため
             shown = max(0.15, self.latency + 0.1)  # 点灯・消灯が映像に出るまで
         self.pantilt.move(pan, tilt)
-        self.tried.append((pan, tilt))
         time.sleep(settle)
-        off = [self.clear_frame(), *_grab(self.camera, FRAMES_OFF - 1)]
+        self.blocked_by = None
+        if self.watch_spot is not None and spot is not None:
+            clear = self.camera.read_fresh().copy()
+            self.blocked_by = self.near_spot(clear, spot)
+            if self.blocked_by:
+                return None
+        else:
+            clear = self.clear_frame()
+        self.tried.append((pan, tilt))
+        off = [clear, *_grab(self.camera, FRAMES_OFF - 1)]
         self.laser.on()
         time.sleep(shown)
         on = [self.camera.read_fresh().copy(), *_grab(self.camera, FRAMES_ON - 1)]
@@ -233,6 +335,8 @@ class _Probe:
         time.sleep(shown)
         off += [self.camera.read_fresh().copy(), *_grab(self.camera, FRAMES_OFF - 1)]
         dot = find_laser_dot(off, on, c.min_dot_intensity)
+        if dot is not None and spot is not None and dist(dot, spot) > MOVED * self.camera.size[0]:
+            dot = None  # 見込みと離れすぎ: 猫など、ほかの動いた物を光と間違えた
         if dot is not None:
             self.points.append((dot[0], dot[1], pan, tilt))
         self.last_frame = off[0]
@@ -241,21 +345,42 @@ class _Probe:
         return dot
 
     def sweep(self, angles: Sequence[tuple[float, float]], note: str = "") -> None:
-        for i, (pan, tilt) in enumerate(angles, 1):
-            self.report(f"測定中 {i}/{len(angles)}{note}（見つかった点 {len(self.points)}）")
-            dot = self.look(pan, tilt)
+        """角度を順に測る。猫や人のそばは後回しにして、空いている所から測る。"""
+        todo, total, blocked, waiting = deque(angles), len(angles), 0, None
+        while todo:
+            pan, tilt = todo.popleft()
+            spot = self.spot_of((pan, tilt))
+            who = self.near_spot(self.camera.read_fresh().copy(), spot)  # サーボを動かす前に確かめる
+            if not who:
+                self.report(f"測定中 {total - len(todo)}/{total}{note}（見つかった点 {len(self.points)}）")
+                dot = self.look(pan, tilt, spot)
+                who = self.blocked_by
+            if who:
+                todo.append((pan, tilt))
+                blocked += 1
+                if blocked >= len(todo):  # 残りは全部、猫や人のそば
+                    waiting = waiting or time.monotonic()
+                    if not self._wait_for(who, len(todo), waiting, BLOCKED_S):
+                        log.info("%sがどかないので、%d か所は測らずに進みます", who, len(todo))
+                        self.skipped += todo
+                        return
+                continue
+            blocked, waiting = 0, None
+            if dot is None:
+                self.missed.append((pan, tilt))
             where = "見つかりません" if dot is None else "(%.1f, %.1f)" % dot
-            log.info("[%2d/%d] pan=%5.1f tilt=%5.1f → %s", i, len(angles), pan, tilt, where)
+            log.info("[%2d/%d] pan=%5.1f tilt=%5.1f → %s", total - len(todo), total, pan, tilt, where)
 
     def untried(self, angles: Sequence[tuple[float, float]], gap: float | None = None) -> list[tuple[float, float]]:
-        """まだ近く（gap 度。なければ格子の間隔の 6 割）を照らしていない角度だけにする。"""
-        if not self.tried or not angles:
+        """まだ近く（gap 度。なければ格子の間隔の 6 割）を照らしていない角度だけにする。飛ばした所も除く。"""
+        done = self.tried + self.skipped
+        if not done or not angles:
             return list(angles)
-        a, t = np.asarray(angles), np.asarray(self.tried)
+        a, t = np.asarray(angles), np.asarray(done)
         steps = [np.diff(np.unique(a[:, k].round(3))) for k in (0, 1)]
         half = np.array([gap or (0.6 * s.min() if len(s) else 1.0) for s in steps])
         near = (np.abs(a[:, None] - t[None]) <= half).all(axis=2).any(axis=1)
-        return [q for q, done in zip(angles, near) if not done]
+        return [q for q, skip in zip(angles, near) if not skip]
 
 
 def _finish(cfg: Config, camera: Camera, probe: _Probe) -> Calibration:
@@ -290,9 +415,9 @@ def _finish(cfg: Config, camera: Camera, probe: _Probe) -> Calibration:
 
 
 def wait_until_clear(
-    camera: Camera, watch: Callable[[np.ndarray], str | None] | None, report: Callable[[str], None]
+    camera: Camera, watch: Callable[[np.ndarray], str | None] | None, report: Callable[[str], None], hold: float | None = None
 ) -> np.ndarray:
-    """今の画像を返す。猫や人が映っていたら、いなくなって CLEAR_HOLD_S たつまで待つ（消灯中に呼ぶこと）。"""
+    """今の画像を返す。猫や人が映っていたら、いなくなって hold 秒（なければ CLEAR_HOLD_S）たつまで待つ（消灯中に呼ぶこと）。"""
     frame = camera.read_fresh().copy()
     if watch is None:
         return frame
@@ -305,10 +430,10 @@ def wait_until_clear(
         now = time.monotonic()
         if found:
             seen = now
-        elif now - seen >= CLEAR_HOLD_S:
+        elif now - seen >= (CLEAR_HOLD_S if hold is None else hold):
             return frame
         if now - start > CLEAR_TIMEOUT_S:
-            raise CalibrationAborted("猫や人がいなくならないので、中止しました。いないときにやり直してください")
+            raise CalibrationAborted(STAYING)
         report(f"{found}がいるので、待っています" if found else "まもなく再開します")
         time.sleep(0.3)
         frame = camera.read_fresh().copy()

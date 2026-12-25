@@ -31,7 +31,7 @@ from .behavior import Command, Mode, PlayBehavior
 from .calibration import Calibration, reach_polygon
 from .config import Config, is_active_time
 from .area import COVERED, REACH_SHRINK, Target, usable_area
-from .geometry import Point, Rect, expand_rect, rect_near_polygon
+from .geometry import Point, Rect, expand_rect, point_in_rect, rect_near_polygon
 from .hardware import make_camera, make_laser, make_pantilt
 from .motion import MotionGate
 from .roam import Roamer
@@ -290,7 +290,7 @@ def limits_of(angles: list[tuple[float, float]]) -> dict[str, float]:
     return dict(zip(SERVO_LIMITS, (round(v, 1) for v in (p1, p2, t1, t2, (p1 + p2) / 2, (t1 + t2) / 2))))
 
 
-LIT_NEAR = 0.1  # 位置合わせで光を当てる所から、画像の幅に対してこの割合より近くに猫や人がいたら、消して待つ
+SPOT_NEAR = 0.08  # 位置合わせで光を当てる所から、画像の幅に対してこの割合より近くに猫や人がいたら、そこは後回しにする
 AUTO_SHRINK = 0.08  # 遊ぶ範囲を囲んでいないときは、届く範囲をこれだけ縮めた所で遊ぶ
 AIM_IDLE_S = 60.0  # 可動範囲の調整で、操作がこれだけないと終了する
 AIM_LASER_S = 20.0  # 調整中のレーザーは、操作がこれだけないと消す
@@ -362,7 +362,7 @@ def _json_body(body: bytes) -> dict:
 
 
 def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None = None) -> None:
-    from .calibrate import CalibrationAborted, calibrate_with
+    from .calibrate import CLEAR_HOLD_S, CalibrationAborted, calibrate_with
     from .config import normalize_zones, save_ui_settings
     from .detector import load_detector
     from .discover import HostBook, device_id, scan
@@ -520,24 +520,39 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 maint.cancel.clear()
             reboots_before = shared.reboot_count
 
-            def watch(frame, anywhere: bool = False) -> str | None:
-                """位置合わせの間の見張り。光の当たる所の近くに猫や人がいれば、その名前を返す。
-
-                「人がいる間は消す」を切っていれば、人では止めない。
-                光がどこに写るか分からないとき（anywhere）は、その設定に関係なく、映像のどこにいても返す。カメラとレーザーは隣にあるので、
-                映像の上で離れていれば、光の通り道からも離れている。
-                """
+            def check_abort() -> None:
                 if stop.is_set() or maint.cancel.is_set():
                     raise CalibrationAborted("中止しました。前の位置合わせの結果はそのまま残っています")
                 if shared.reboot_count != reboots_before:
                     why = reset_text(shared.reboots[-1]) if shared.reboots else ""
                     raise CalibrationAborted(f"途中で ESP32 が再起動したので、中止しました（{why}）。電源を確認してください")
-                lit, near = target.lit if target is not None and not anywhere else [], LIT_NEAR * size[0]
-                live, _ = split_still(time.monotonic(), frame, detector.detect(frame), lit if len(lit) >= 3 else None)
-                labels = {x.label for x in live if len(lit) < 3 or rect_near_polygon(x.box, lit, near)}
-                if "cat" in labels:
-                    return "猫"
-                return "人" if "person" in labels and (cfg.play.person_safety or anywhere) else None
+
+            def watch(frame, people: bool = False) -> str | None:
+                """光がどこに写るか分からないときの見張り。映像のどこかに猫や人がいれば、その名前を返す。
+
+                people: 「人がいる間は消す」を切っていても、人がいれば待つか（光を探して部屋のあちこちを照らすとき）。
+                """
+                check_abort()
+                live, _ = split_still(time.monotonic(), frame, detector.detect(frame), None)
+                labels = {x.label for x in live}
+                return "猫" if "cat" in labels else "人" if "person" in labels and (people or cfg.play.person_safety) else None
+
+            seen: list[tuple[float, str, Rect]] = []  # 最近見つけた猫と人（いつまで「いる」とみなすか, 名前, 枠）
+
+            def watch_spot(frame, spot: Point) -> str | None:
+                """これから光を当てる所のそばに猫や人がいれば、その名前を返す。「人がいる間は消す」を切っていれば、人では止めない。
+
+                カメラとレーザーは隣にあるので、映像の上で離れていれば、光の通り道からも離れている。
+                """
+                check_abort()
+                now = time.monotonic()
+                live, _ = split_still(now, frame, detector.detect(frame), target.lit)
+                seen[:] = [x for x in seen if x[0] > now]
+                seen.extend((now + 1.0, "猫", x.box) for x in live if x.label == "cat")
+                if cfg.play.person_safety:  # 人の検出は途切れやすいので、長めに覚えておく
+                    seen.extend((now + CLEAR_HOLD_S, "人", x.box) for x in live if x.label == "person")
+                near = SPOT_NEAR * size[0]
+                return next((who for _, who, box in seen if point_in_rect(spot, expand_rect(box, near))), None)
 
             def worker() -> None:
                 nonlocal cal
@@ -551,8 +566,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         new_cal = calibrate_with(
                             cfg, camera, laser, pantilt, progress=maint.set_message,
                             on_frame=preview.update if preview is not None else None, watch=watch,
-                            target=target, known=known,
-                            watch_search=lambda frame: watch(frame, anywhere=True),
+                            target=target, known=known, watch_spot=watch_spot,
+                            watch_search=lambda frame: watch(frame, people=True),
                         )
                     finally:
                         for k, v in before.items():
