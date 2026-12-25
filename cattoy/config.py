@@ -53,6 +53,7 @@ class DetectorConfig:
     cat_model_path: str = "models/cat.onnx"
     cat_conf_threshold: float = 0.5  # 低いと、スリッパや人の足を猫と間違えることがある
     person_interval_s: float = 0.2
+    still_after_s: float = 120.0  # この秒数まったく変わらない「人」「猫」は、見間違い（服や箱）とみなす。0 なら使わない
 
 
 @dataclass

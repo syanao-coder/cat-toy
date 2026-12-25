@@ -124,6 +124,19 @@ def expand_rect(r: Rect, m: float) -> Rect:
     return (r[0] - m, r[1] - m, r[2] + m, r[3] + m)
 
 
+def rect_near_polygon(r: Rect, poly: Polygon, margin: float = 0.0) -> bool:
+    """四角を margin だけ広げた範囲が、多角形と重なるか（辺は細かく区切って調べる）。"""
+    r = expand_rect(r, margin)
+    corners = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])]
+    if any(point_in_polygon(c, poly) for c in corners):
+        return True
+    for a, b in zip(poly, [*poly[1:], poly[0]]):
+        n = max(int(dist(a, b) // 4), 1)
+        if any(point_in_rect((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n), r) for k in range(n + 1)):
+            return True
+    return False
+
+
 def push_out_of_rect(p: Point, r: Rect, gap: float = 1.0) -> Point:
     """p が四角の中なら、いちばん近い辺の gap ピクセル外へ出した点を返す（外ならそのまま）。"""
     if not point_in_rect(p, r):
