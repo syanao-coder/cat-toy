@@ -35,6 +35,7 @@ class CameraConfig:
     device: str | int = 0  # opencv のときのデバイス番号 or 動画ファイル
     width: int = 640
     height: int = 480
+    min_level: int = 24  # ESP32 が感度と露光を上限まで上げても、画面の明るさ（目標は約 60）がこれより低ければ「暗すぎる」とみなして遊ばない
     hflip: bool = False
     vflip: bool = False
 
@@ -47,6 +48,11 @@ class DetectorConfig:
     iou_threshold: float = 0.45
     threads: int = 4
     device: str = "auto"  # "auto"（GPU があれば GPU）| "cuda" | "cpu"
+    # この家の猫を覚えさせた、猫専用のモデル。ファイルがあれば毎回これで猫を探し、
+    # 重い model_path のほう（人と、ふつうの猫）は person_interval_s ごとに調べる。なければ今までどおり model_path だけを使う
+    cat_model_path: str = "models/cat.onnx"
+    cat_conf_threshold: float = 0.4
+    person_interval_s: float = 0.2
 
 
 @dataclass
@@ -92,7 +98,8 @@ class PlayConfig:
     # --- セッション ---
     session_max_s: float = 600.0  # 1回の遊びの最大時間
     cooldown_s: float = 1800.0  # 遊んだ後の休憩時間
-    start_delay_s: float = 1.5  # 猫がこの秒数見え続けたら開始（誤検出対策）
+    start_delay_s: float = 0.6  # 猫がこの秒数見え続けて、
+    start_hits: int = 4  # この回数以上見つかったら開始（誤検出対策）
     lost_timeout_s: float = 4.0  # 猫を見失ってこの秒数でレーザー停止
     reset_after_s: float = 300.0  # 猫がこの秒数いなければ遊んだ時間をリセット
     active_hours: str = "07:00-23:00"  # 動作する時間帯。空文字なら常時
@@ -125,6 +132,7 @@ class RuntimeConfig:
     control_hz: float = 50.0
     web_port: int = 8080  # 操作画面（スマホ用）のポート。0 なら無効
     standby_interval_s: float = 1.0  # 猫がいない間は、この間隔でだけ認識する（負荷を下げる）
+    standby_check_s: float = 0.2  # その合間も、この間隔で映像の変化だけを見て、動く物があればすぐ認識する（0 なら見ない）
     state_path: str = "state.json"  # ON/OFF と遊んだ記録の保存先
     settings_path: str = "settings.json"  # 操作画面で変えた設定（サーボの可動範囲など）の保存先
 

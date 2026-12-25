@@ -253,8 +253,11 @@ function render() {
   const rows = [
     ['猫', st.cat ? '見えています' : '–'],
     ['認識', st.detector + '・' + visionText + (st.vision === 'active' ? '（' + st.fps + ' fps）' : '')],
+    ['認識の速さ', st.detect_ms ? '1 枚 ' + st.detect_ms + ' ms' + (st.cat_model ? '（猫専用モデル）' : '') : '–'],
     ['映像の遅れ', st.latency_ms + ' ms'],
   ];
+  const cam = st.esp32 && st.esp32.online && st.esp32.cam;
+  if (cam) rows.push(['部屋の明るさ', st.too_dark ? '暗すぎて見えません' : cam.night ? '暗い（感度 ' + cam.gain + ' 倍・露光 ' + (1 << cam.night) + ' 倍）' : cam.gain >= 4 ? 'やや暗い（感度 ' + cam.gain + ' 倍）' : '明るい']);
   if (st.esp32 && st.esp32.online) rows.push(st.esp32.link === 'eth' ? ['ESP32 の接続', '有線 LAN'] : ['ESP32 の電波', st.esp32.rssi + ' dBm']);
   $('detail').innerHTML = rows.map(r => '<div class="row"><span>' + r[0] + '</span><span>' + r[1] + '</span></div>').join('');
 

@@ -77,6 +77,7 @@ _DURATIONS: dict[Move, tuple[float, float]] = {
 _WEIGHTS_CHASING = {Move.LEAD: 0.65, Move.DART: 0.2, Move.FREEZE: 0.1, Move.HIDE: 0.05}
 _WEIGHTS_STILL = {Move.LURE: 0.45, Move.DART: 0.3, Move.FREEZE: 0.15, Move.HIDE: 0.1}
 
+_FIRST_AIM_S = 0.7  # 遊び始めに、サーボが最初の位置へ着くのを待つ時間（ESP32 も、動かし始めの 0.7 秒は点けない）
 _FINISH_WIGGLE_S = 3.0
 _FINISH_TIMEOUT_S = 20.0
 
@@ -119,6 +120,7 @@ class PlayBehavior:
         self._last_t: float | None = None
         self._phase = 0.0
         self._reacted = False
+        self._aimed_at: float | None = None  # 猫を確認している間に、最初の位置へ向け始めた時刻
         self.no_go: list[Rect] = []
         self.set_no_go_zones(no_go or [])
 
@@ -153,16 +155,27 @@ class PlayBehavior:
             self._set_mode(Mode.IDLE, now)
 
         if self.mode is Mode.IDLE:
+            reason = None
             if cat is None:
-                return self._off("猫を待っています")
-            if cat.visible_for < cfg.start_delay_s:
-                return self._off("猫を確認中")
-            if not active_time:
-                return self._off("動作時間外")
-            if person and cfg.person_safety:
-                return self._off("人がいるため待機")
+                reason = "猫を待っています"
+            elif not active_time:
+                reason = "動作時間外"
+            elif person and cfg.person_safety:
+                reason = "人がいるため待機"
+            if cat is None or reason is not None:
+                self._aimed_at = None
+                return self._off(reason or "")
+            if cat.visible_for < cfg.start_delay_s or cat.hits < cfg.start_hits:
+                if cat.hits < 2:  # 1 回だけの見間違いでは、サーボを動かさない
+                    return self._off("猫を確認中")
+                return self._aim_ahead(now, cat)
+            waited = now - self._aimed_at if self._aimed_at is not None else 0.0
+            aimed = self.dot if self._aimed_at is not None and not self._in_keepout(self.dot, cat) else None
+            self._aimed_at = None
             self._set_mode(Mode.PLAY, now)
-            self._begin(Move.HIDE, now, cat, duration=0.6)  # 消灯したまま最初の位置へ移動
+            self._begin(Move.HIDE, now, cat, duration=max(_FIRST_AIM_S - waited, 0.0) if aimed else _FIRST_AIM_S)  # 消灯したまま最初の位置へ移動
+            if aimed is not None:
+                self.anchor = aimed
 
         if self.mode is Mode.PLAY:
             if cat is None:
@@ -178,6 +191,13 @@ class PlayBehavior:
         return self._safety(self._finish(now, dt, cat), cat, person)
 
     # ------------------------------------------------------------------ 内部
+
+    def _aim_ahead(self, now: float, cat: CatState) -> Command:
+        """猫を確認している間に、消灯したまま最初の位置へ向けておく（確認できたらすぐ始められるように）。"""
+        if self._aimed_at is None or self._in_keepout(self.dot, cat):
+            self._aimed_at = now
+            self.dot = self._move_dot(self._pick_point(cat, self.cfg.lure_distance, spread_deg=120))
+        return Command(False, self.dot, self.mode, None, "猫を確認中")
 
     def _off(self, reason: str) -> Command:
         return Command(False, None, self.mode, None, reason)

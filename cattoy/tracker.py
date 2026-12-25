@@ -33,6 +33,7 @@ class CatState:
     box: tuple[float, float, float, float]
     visible_for: float  # 途切れずに見えている秒数
     age: float  # 最後に検出してからの秒数
+    hits: int = 99  # 途切れずに見えている間に、見つかった回数
     others: tuple[tuple[float, float, float, float], ...] = ()  # 追っていない猫の外接矩形（光を当てないため）
 
     @property
@@ -70,6 +71,7 @@ class CatTracker:
         self._wh = (0.0, 0.0)
         self._first_seen = 0.0
         self._last_seen = 0.0
+        self._hits = 0
         self._others: list[tuple[float, tuple[float, float, float, float]]] = []  # (見た時刻, 外接矩形)
 
     def update(self, t: float, detections: list[Detection]) -> None:
@@ -98,6 +100,7 @@ class CatTracker:
                 self._size = det.size
                 self._wh = wh
                 self._first_seen = t
+                self._hits = 1
             else:
                 rx, ry = c[0] - pred[0], c[1] - pred[1]
                 self._center = (pred[0] + self.alpha * rx, pred[1] + self.alpha * ry)
@@ -105,8 +108,10 @@ class CatTracker:
                 self._velocity = (vx + self.beta * rx / dt, vy + self.beta * ry / dt)
                 self._size += 0.3 * (det.size - self._size)
                 self._wh = (self._wh[0] + 0.3 * (wh[0] - self._wh[0]), self._wh[1] + 0.3 * (wh[1] - self._wh[1]))
+                self._hits += 1
                 if t - self._last_seen > self.gap_reset_s:
                     self._first_seen = t
+                    self._hits = 1
             self._last_seen = t
             seen = [(t, d.box) for d in detections if d is not det]
             # 前に見たほかの猫: 今も見えているか、追っている猫と重なるなら、新しいほうだけでよい
@@ -138,6 +143,7 @@ class CatTracker:
                 box=self._box(c),
                 visible_for=self._last_seen - self._first_seen,
                 age=max(age, 0.0),
+                hits=self._hits,
                 others=tuple(b for t0, b in self._others if t - t0 <= self.others_hold_s),
             )
 

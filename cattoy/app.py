@@ -32,6 +32,7 @@ from .calibration import Calibration
 from .config import Config, is_active_time
 from .geometry import Point, Rect
 from .hardware import make_camera, make_laser, make_pantilt
+from .motion import MotionGate
 from .tracker import CatTracker, Detection
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ log = logging.getLogger(__name__)
 PERSON_HOLD_S = 1.5  # 人を最後に検出してからこの秒数は消灯を続ける
 VIDEO_STALE_S = 1.5  # 新しい映像がこれだけ届かなければ消灯する（猫や人の今の位置が分からないため）
 VIDEO_RETRY_S = 1.0  # ESP32 の映像が取れなかったとき、次に試すまでの時間
+NORMAL_INTERVAL_S = 0.04  # 明るいときの、映像が届く間隔（位置合わせで測る遅れは、このときの値とみなす）
 SEARCH_AFTER_S = 20.0  # ESP32 とこれだけつながらなければ、LAN の中を探し直す
 SEARCH_EVERY_S = 120.0  # 見つからないとき、次に探すまでの時間
 
@@ -173,12 +175,25 @@ class StateStore:
             log.warning("%s に保存できません: %s", self.path, e)
 
 
+def too_dark(esp32: dict | None, min_level: int) -> bool:
+    """感度と露光を上限まで上げても暗いか（ESP32 のファームウェア 0.6.0 から分かる）。
+
+    明かりがないと映るのはざらつきだけで、猫も人も見分けられない。
+    """
+    cam = (esp32 or {}).get("cam")
+    if not cam:
+        return False
+    full = cam["gain"] >= 0.9 * min(cam["gain_max"], 32) and cam["night"] >= cam["night_max"]
+    return full and cam["level"] < min_level
+
+
 class _Shared:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.cmd: Command | None = None
         self.person_seen_at = -1e9
         self.fps = 0.0
+        self.detect_ms = 0.0  # 1 枚の認識にかかる時間（ならした値）
         self.vision = "off"
         self.esp32: dict | None = None
         self.camera_down = False  # ESP32 とは通信できるが、カメラが動いていない
@@ -277,7 +292,7 @@ def _json_body(body: bytes) -> dict:
 def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None = None) -> None:
     from .calibrate import CalibrationAborted, calibrate_with
     from .config import normalize_zones, save_ui_settings
-    from .detector import YoloOnnxDetector
+    from .detector import load_detector
     from .discover import HostBook, device_id, scan
 
     stop = stop or threading.Event()
@@ -299,10 +314,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
     threads: list[threading.Thread] = []
     try:
         size = camera.size
-        d = cfg.detector
-        detector = YoloOnnxDetector(
-            model_path(cfg), d.input_size, d.conf_threshold, d.iou_threshold, d.threads, d.device
-        )
+        detector = load_detector(cfg.detector, model_path(cfg), cfg.resolve(cfg.detector.cat_model_path))
+        detect_fast = getattr(detector, "detect_fast", detector.detect)
         shared = _Shared()
         maint = Maintenance()
         cal = try_load_calibration(cfg, size)
@@ -320,6 +333,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             active = active_now()
             mode = p.behavior.mode if p else Mode.IDLE
             cooldown_left = max(0.0, p.behavior.cooldown_until - now) if p else 0.0
+            dark = too_dark(esp, cfg.camera.min_level)
             m = maint.snapshot()
             if m["mode"] == "calibrating":
                 label = "位置合わせ中"
@@ -329,6 +343,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 label = "位置合わせが必要です"
             elif video_lost and vision != "off":
                 label = "映像が届くのを待っています"
+            elif dark and vision != "off":
+                label = "暗すぎて見えません"
             else:
                 label = state_label(store.enabled, active, mode, cooldown_left)
             s = cfg.servo
@@ -346,6 +362,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "vision": vision,
                 "fps": round(fps, 1),
                 "detector": detector.provider,
+                "cat_model": hasattr(detector, "detect_fast"),
+                "detect_ms": round(shared.detect_ms, 1),
+                "too_dark": dark,
                 "needs_calibration": p is None,
                 "calibration": (
                     {"points": len(p.cal.points), "rms_px": round(p.cal.rms_px, 1), "latency_ms": round(p.latency * 1000)}
@@ -613,6 +632,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             from .preview import draw_overlay
 
             last = time.monotonic()
+            gate = MotionGate()
+            checked_at = -1e9  # 待機中に、最後に認識した時刻
             try:
                 while not stop.is_set():
                     if maint.mode == "calibrating":  # カメラは位置合わせ側が使う
@@ -650,10 +671,24 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         log.info("ESP32 の映像が戻りました")
                     if maint.mode == "calibrating":
                         continue
-                    dets: list[Detection] = detector.detect(frame) if mode != "off" else []
+                    dark = too_dark(shared.esp32, cfg.camera.min_level)
+                    look = mode != "off" and not dark
+                    if mode == "standby":
+                        moved = gate.moved(frame)
+                        look = look and (moved or started - checked_at >= cfg.runtime.standby_interval_s)
+                    else:
+                        gate.reset()
+                    dets: list[Detection] = []
+                    if look:
+                        t0 = time.monotonic()
+                        dets = detector.detect(frame) if mode == "standby" else detect_fast(frame)
+                        ms = (time.monotonic() - t0) * 1000
+                        shared.detect_ms = 0.9 * shared.detect_ms + 0.1 * ms if shared.detect_ms else ms
+                        checked_at = started
                     now = time.monotonic()
-                    if p is not None:
-                        t = arrived - p.latency  # 実際に撮影されたおおよその時刻
+                    if p is not None and (look or dark):
+                        # 実際に撮影されたおおよその時刻。暗くて露光を延ばしている間は、その分だけ前になる
+                        t = arrived - p.latency - max(0.0, camera.frame_interval_s - NORMAL_INTERVAL_S) / 2
                         p.tracker.update(t, [x for x in dets if x.label == "cat"])
                     with shared.lock:
                         shared.video_lost = False
@@ -672,7 +707,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         )
                         preview.update(img)
                     if mode == "standby":
-                        stop.wait(max(0.0, cfg.runtime.standby_interval_s - (time.monotonic() - started)))
+                        r = cfg.runtime
+                        every = min(r.standby_check_s, r.standby_interval_s) if r.standby_check_s > 0 else r.standby_interval_s
+                        stop.wait(max(0.0, every - (time.monotonic() - started)))
             except BaseException as e:  # 制御ループ側で検知して安全に止める
                 shared.error = e
                 stop.set()
@@ -744,9 +781,12 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     with shared.lock:
                         person = now - shared.person_seen_at < PERSON_HOLD_S
                         stale = now - shared.frame_at > VIDEO_STALE_S
+                        dark = too_dark(shared.esp32, cfg.camera.min_level)
                     cmd = p.behavior.step(now, cat, person, active_now())
                     if cmd.laser_on and stale:
                         cmd.laser_on, cmd.reason = False, "映像が途切れたため消灯"
+                    if cmd.laser_on and dark:
+                        cmd.laser_on, cmd.reason = False, "暗すぎて見えないため消灯"
                     if cmd.mode is Mode.PLAY:
                         store.add_play(dt_s)
                 else:

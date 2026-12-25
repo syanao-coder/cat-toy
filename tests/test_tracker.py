@@ -68,3 +68,13 @@ def test_remembers_the_first_cat_when_switching():
     tr.update(0.1, [det(500, 400)])
     s = tr.state_at(0.1)
     assert s.center == (500, 400) and s.others == (det(100, 100).box,)
+
+
+def test_counts_hits_and_starts_over_after_a_gap():
+    tr = CatTracker(lost_timeout_s=4.0)
+    box = (100.0, 100.0, 160.0, 140.0)
+    for i in range(5):
+        tr.update(i * 0.04, [Detection("cat", 0.9, box)])
+        assert tr.state_at(i * 0.04).hits == i + 1
+    tr.update(3.0, [Detection("cat", 0.9, box)])  # 途切れたあとは、確かめ直す
+    assert tr.state_at(3.0).hits == 1
