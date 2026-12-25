@@ -1,5 +1,6 @@
 import numpy as np
 
+from cattoy.app import PERSON_NEAR
 from cattoy.geometry import rect_near_polygon
 from cattoy.still import StillObjects
 from cattoy.tracker import CatTracker, Detection
@@ -90,8 +91,11 @@ def test_label_is_kept_apart_and_memory_is_limited():
 
 
 def test_person_near_the_play_area():
-    assert not rect_near_polygon(COAT, AREA, 40)
-    assert rect_near_polygon((300, 100, 370, 480), AREA, 40)
+    margin = PERSON_NEAR * 640
+    assert margin > 16  # 狙いのずれ（実機で最大 15.8 ピクセル）より広い
+    assert not rect_near_polygon(COAT, AREA, margin)
+    assert not rect_near_polygon((318, 1, 401, 190), AREA, margin)  # 範囲の角の近くの、ベッドの端の毛布
+    assert rect_near_polygon((300, 100, 390, 480), AREA, margin)
     assert rect_near_polygon((0, 0, 640, 480), AREA)  # 範囲をまるごと含む
     assert rect_near_polygon((470, 300, 480, 310), AREA)  # 範囲の中にすっぽり入る
 
