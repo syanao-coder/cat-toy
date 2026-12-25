@@ -34,6 +34,7 @@ from .area import COVERED, REACH_SHRINK, plan_angles, usable_area
 from .geometry import Point, Rect, rect_near_polygon
 from .hardware import make_camera, make_laser, make_pantilt
 from .motion import MotionGate
+from .roam import Roamer
 from .still import StillObjects
 from .tracker import CatTracker, Detection
 
@@ -382,6 +383,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
         set_up_play()
 
+        roamer = Roamer(size)
+
         def to_ratio(poly: list[Point]) -> list[list[float]]:
             return [[round(x / size[0], 4), round(y / size[1], 4)] for x, y in poly]
 
@@ -395,8 +398,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 video_lost, reboots = shared.video_lost, list(shared.reboots)
             p = play
             active = active_now()
-            mode = p.behavior.mode if p else Mode.IDLE
-            cooldown_left = max(0.0, p.behavior.cooldown_until - now) if p else 0.0
+            by_cat = p is not None and not cfg.play.always_on  # 遊びの進み具合を持つのは、猫に合わせるモードだけ
+            mode = p.behavior.mode if by_cat else Mode.IDLE
+            cooldown_left = max(0.0, p.behavior.cooldown_until - now) if by_cat else 0.0
             dark = too_dark(esp, cfg.camera.min_level)
             m = maint.snapshot()
             if m["mode"] == "calibrating":
@@ -409,11 +413,14 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 label = "映像が届くのを待っています"
             elif dark and vision != "off":
                 label = "暗すぎて見えません"
+            elif cfg.play.always_on and store.enabled and active:
+                label = "光りっぱなしで動いています"
             else:
                 label = state_label(store.enabled, active, mode, cooldown_left)
             s = cfg.servo
             return {
                 "enabled": store.enabled,
+                "always_on": cfg.play.always_on,
                 "label": label,
                 "mode": mode.value,
                 "move": cmd.move.value if cmd and cmd.move else None,
@@ -602,6 +609,12 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             log.info("操作画面から遊ぶ範囲を保存しました（%d 点・届く割合 %.0f%%）", len(cfg.play.play_area), 100 * covered)
             return {"ok": True, "drawn": cfg.play.play_area, "covered": round(covered, 3), "enough": covered >= COVERED}
 
+        def set_always_on(body: bytes) -> dict:
+            """光りっぱなしのモードと、猫に合わせるモードを切り替える。"""
+            save_ui_settings(cfg, "play", {"always_on": _json_body(body).get("on")})
+            log.info("%sモードにしました", "光りっぱなしの" if cfg.play.always_on else "猫に合わせる")
+            return {"ok": True, "always_on": cfg.play.always_on}
+
         def save_no_go_zones(body: bytes) -> dict:
             zones = normalize_zones(_json_body(body).get("zones"))
             save_ui_settings(cfg, "play", {"no_go_zones": zones})
@@ -635,6 +648,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "/api/aim": aim,
                 "/api/aim/stop": stop_aim,
                 "/api/servo-limits": save_servo_limits,
+                "/api/always-on": set_always_on,
                 "/api/play-area": save_play_area,
                 "/api/no-go-zones": save_no_go_zones,
                 "/api/play-settings": save_play_settings,
@@ -730,7 +744,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             return {"host": host, "changed": host != before}
 
         def vision_mode(now: float, p: PlaySetup | None) -> str:
-            if p is None or not store.enabled or not active_now() or p.behavior.mode is Mode.COOLDOWN:
+            if p is None or not store.enabled or not active_now():
+                return "off"
+            if cfg.play.always_on or p.behavior.mode is Mode.COOLDOWN:  # 光りっぱなしでは、猫や人の判定を使わない
                 return "off"
             if p.behavior.mode in (Mode.PLAY, Mode.FINISH) or p.tracker.state_at(now) is not None:
                 return "active"
@@ -891,7 +907,12 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 cmd = Command(False, None, Mode.IDLE, None, "位置合わせが必要です" if cal is None else "囲んだ範囲にレーザーが届きません")
                 laser.set(False)
             else:
-                if store.enabled:
+                always = cfg.play.always_on
+                if not (always and store.enabled):
+                    roamer.stop()
+                if always and store.enabled:
+                    cmd = roamer.step(now, p.area, p.behavior.no_go) if active_now() else Command(False, None, Mode.IDLE, None, "動作時間外")
+                elif store.enabled:
                     cat = p.tracker.state_at(now)
                     with shared.lock:
                         person = shared.person.present(now)
@@ -909,6 +930,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 if cmd.target is not None:
                     pantilt.move(*p.cal.pixel_to_angles(*cmd.target))
                     last_aim = now
+                laser.limited = not always
                 laser.set(cmd.laser_on)
             if m_mode is None and cmd.target is None and now - last_aim > cfg.servo.release_after_s:
                 pantilt.release()

@@ -107,6 +107,8 @@ class PlayConfig:
     reset_after_s: float = 300.0  # 猫がこの秒数いなければ遊んだ時間をリセット
     active_hours: str = "07:00-23:00"  # 動作する時間帯。空文字なら常時
     person_safety: bool = True  # 人を検出している間はレーザー消灯
+    # 光りっぱなし: 猫や人の判定を使わず、点けたまま動かし続ける（遊ぶ範囲・禁止エリア・動作時間帯だけ守る）。操作画面で切り替えられる
+    always_on: bool = False
 
     # --- 距離（猫の体長を 1 とした倍率）---
     keepout_margin: float = 0.35  # 猫の外接矩形をこれだけ広げた範囲にはレーザーを当てない
@@ -295,7 +297,7 @@ def normalize_area(raw: Any) -> list[list[float]]:
 # 操作画面から変えてよい設定（セクション → 項目）
 UI_EDITABLE = {
     "servo": ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home"),
-    "play": ("play_area", "no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
+    "play": ("always_on", "play_area", "no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
 }
 
 
@@ -321,8 +323,15 @@ def _seconds_between(name: str, lo: float, hi: float) -> Callable[[Any], float]:
     return check
 
 
+def _yes_no(raw: Any) -> bool:
+    if not isinstance(raw, bool):
+        raise ValueError("true か false で指定してください")
+    return raw
+
+
 # 保存・読み込みのときに値を確かめる関数（ないものは今の値と同じ型に変えるだけ）
 _UI_CHECK = {
+    ("play", "always_on"): _yes_no,
     ("play", "play_area"): normalize_area,
     ("play", "no_go_zones"): normalize_zones,
     ("play", "active_hours"): normalize_hours,
