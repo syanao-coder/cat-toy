@@ -450,6 +450,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             return {
                 "enabled": store.enabled,
                 "always_on": cfg.play.always_on,
+                "person_safety": cfg.play.person_safety,
                 "label": label,
                 "mode": mode.value,
                 "move": cmd.move.value if cmd and cmd.move else None,
@@ -522,7 +523,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             def watch(frame, anywhere: bool = False) -> str | None:
                 """位置合わせの間の見張り。光の当たる所の近くに猫や人がいれば、その名前を返す。
 
-                光がどこに写るか分からないとき（anywhere）は、映像のどこにいても返す。カメラとレーザーは隣にあるので、
+                「人がいる間は消す」を切っていれば、人では止めない。
+                光がどこに写るか分からないとき（anywhere）は、その設定に関係なく、映像のどこにいても返す。カメラとレーザーは隣にあるので、
                 映像の上で離れていれば、光の通り道からも離れている。
                 """
                 if stop.is_set() or maint.cancel.is_set():
@@ -535,7 +537,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 labels = {x.label for x in live if len(lit) < 3 or rect_near_polygon(x.box, lit, near)}
                 if "cat" in labels:
                     return "猫"
-                return "人" if "person" in labels and cfg.play.person_safety else None
+                return "人" if "person" in labels and (cfg.play.person_safety or anywhere) else None
 
             def worker() -> None:
                 nonlocal cal
@@ -659,6 +661,12 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             log.info("%sモードにしました", "光りっぱなしの" if cfg.play.always_on else "猫に合わせる")
             return {"ok": True, "always_on": cfg.play.always_on}
 
+        def set_person_safety(body: bytes) -> dict:
+            """「猫に合わせる」で、人が写っている間は消すか。"""
+            save_ui_settings(cfg, "play", {"person_safety": _json_body(body).get("on")})
+            log.info("人がいる間は%sようにしました", "消す" if cfg.play.person_safety else "消さない")
+            return {"ok": True, "person_safety": cfg.play.person_safety}
+
         def save_no_go_zones(body: bytes) -> dict:
             zones = normalize_zones(_json_body(body).get("zones"))
             save_ui_settings(cfg, "play", {"no_go_zones": zones})
@@ -694,6 +702,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "/api/aim/stop": stop_aim,
                 "/api/servo-limits": save_servo_limits,
                 "/api/always-on": set_always_on,
+                "/api/person-safety": set_person_safety,
                 "/api/play-area": save_play_area,
                 "/api/no-go-zones": save_no_go_zones,
                 "/api/play-settings": save_play_settings,
@@ -960,12 +969,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         person = shared.person.present(now)
                         stale = now - shared.frame_at > VIDEO_STALE_S
                         dark = too_dark(shared.esp32, cfg.camera.min_level)
-                    cmd = p.behavior.step(now, cat, person, active_now())
-                    if cmd.laser_on and stale:
-                        cmd.laser_on, cmd.reason = False, "映像が途切れたため消灯"
-                    if cmd.laser_on and dark:
-                        cmd.laser_on, cmd.reason = False, "暗すぎて見えないため消灯"
-                    if cmd.mode is Mode.PLAY:
+                    blocked = "映像が途切れたため消灯" if stale else "暗すぎて見えないため消灯" if dark else None
+                    cmd = p.behavior.step(now, cat, person, active_now(), blocked)
+                    if cmd.mode is Mode.PLAY and cmd.target is not None:  # 点けられずに待っている間は数えない
                         store.add_play(dt_s)
                 else:
                     cmd = Command(False, None, p.behavior.mode, None, "OFF")

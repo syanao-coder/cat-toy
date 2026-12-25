@@ -131,6 +131,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
     <button class="plain" id="modeAlways">光りっぱなし</button>
   </div>
   <div id="modeHint" class="hint" style="margin:0"></div>
+  <label id="personRow" style="font-size:15px"><input type="checkbox" id="personOff"> 人が写っている間は消す</label>
 </section>
 
 <section class="card">
@@ -272,12 +273,14 @@ function render() {
   const sub = [];
   if (st.enabled && st.mode === 'play') sub.push('今回 ' + fmtMin(st.session_played_s) + ' / ' + fmtMin(st.session_max_s));
   if (st.active_hours) sub.push('動作時間 ' + st.active_hours);
-  if (st.enabled && st.person && st.mode === 'play') sub.push('人がいるため消灯中');
+  if (st.enabled && st.person && st.person_safety && !st.always_on) sub.push('人が写っているので、消して待っています');
   $('sub').textContent = sub.join('　');
   $('modeCat').classList.toggle('on', !st.always_on); $('modeAlways').classList.toggle('on', !!st.always_on);
   $('modeHint').textContent = st.always_on
     ? '人や猫がいても消えません。遊ぶ範囲の中を、禁止エリアをよけて動き続けます。人の顔が入る所は、遊ぶ範囲から外してください。'
-    : '猫が来たら遊び、人が写っている間は消えます。';
+    : st.person_safety ? '猫が来たら遊びます。人が写っている間は、消して待ちます。'
+    : '猫が来たら遊びます。人がいても消えません。人の顔が入る所は、遊ぶ範囲から外してください。';
+  $('personRow').hidden = !!st.always_on; $('personOff').checked = !!st.person_safety;
 
   const off = $('offline');
   if (st.esp32 && !st.esp32.online) { off.textContent = 'ESP32 とつながっていません（電源と LAN・Wi-Fi を確認してください。IP アドレスが変わったときは、下の「メンテナンス」の「ESP32 を探す」）'; off.style.display = 'block'; }
@@ -366,6 +369,13 @@ async function setAlways(on) {
 }
 $('modeCat').onclick = () => setAlways(false);
 $('modeAlways').onclick = () => setAlways(true);
+
+$('personOff').onchange = async e => {
+  const on = e.target.checked;
+  if (!on && !confirm('人が写っていても消えなくなります。\\n光の届く所に顔を近づけないでください。切り替えますか？')) { e.target.checked = true; return; }
+  try { await post('/api/person-safety', { on }); } catch (err) { alert('切り替えられません: ' + err.message); }
+  refresh();
+};
 
 $('liveBtn').onclick = () => {
   const box = $('liveBox'), img = $('liveImg');
