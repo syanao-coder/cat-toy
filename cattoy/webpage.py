@@ -253,6 +253,7 @@ function render() {
   const rows = [
     ['猫', st.cat ? '見えています' : '–'],
     ['認識', st.detector + '・' + visionText + (st.vision === 'active' ? '（' + st.fps + ' fps）' : '')],
+    ['見間違いとして除いた物', (st.ignored || []).length ? st.ignored.map(x => ({person: '人', cat: '猫'}[x] || x)).join('・') + 'に見える動かない物' : 'なし'],
     ['認識の速さ', st.detect_ms ? '1 枚 ' + st.detect_ms + ' ms' + (st.cat_model ? '（猫専用モデル）' : '') : '–'],
     ['映像の遅れ', st.latency_ms + ' ms'],
   ];

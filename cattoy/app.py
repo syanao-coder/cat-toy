@@ -30,14 +30,16 @@ from . import __version__
 from .behavior import Command, Mode, PlayBehavior
 from .calibration import Calibration
 from .config import Config, is_active_time
-from .geometry import Point, Rect
+from .geometry import Point, Rect, rect_near_polygon
 from .hardware import make_camera, make_laser, make_pantilt
 from .motion import MotionGate
+from .still import StillObjects
 from .tracker import CatTracker, Detection
 
 log = logging.getLogger(__name__)
 
 PERSON_HOLD_S = 1.5  # 人を最後に検出してからこの秒数は消灯を続ける
+PERSON_NEAR = 1 / 16  # 動かない「人」でも、遊ぶ範囲からこれ（画像の幅に対する割合）より近ければ、人として扱う
 VIDEO_STALE_S = 1.5  # 新しい映像がこれだけ届かなければ消灯する（猫や人の今の位置が分からないため）
 VIDEO_RETRY_S = 1.0  # ESP32 の映像が取れなかったとき、次に試すまでの時間
 NORMAL_INTERVAL_S = 0.04  # 明るいときの、映像が届く間隔（位置合わせで測る遅れは、このときの値とみなす）
@@ -192,6 +194,7 @@ class _Shared:
         self.lock = threading.Lock()
         self.cmd: Command | None = None
         self.person_seen_at = -1e9
+        self.ignored_at: dict[str, float] = {}  # 動かない物とみなして除いた種類 → 最後に見た時刻
         self.fps = 0.0
         self.detect_ms = 0.0  # 1 枚の認識にかかる時間（ならした値）
         self.vision = "off"
@@ -357,6 +360,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "laser": bool(cmd and cmd.laser_on),
                 "cat": bool(p and p.tracker.state_at(now) is not None),
                 "person": now - person_at < PERSON_HOLD_S,
+                "ignored": sorted(k for k, at in dict(shared.ignored_at).items() if now - at < 10.0),
                 "active_hours": cfg.play.active_hours,
                 "in_active_hours": active,
                 "vision": vision,
@@ -633,6 +637,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
             last = time.monotonic()
             gate = MotionGate()
+            still = StillObjects(cfg.detector.still_after_s)
             checked_at = -1e9  # 待機中に、最後に認識した時刻
             try:
                 while not stop.is_set():
@@ -679,9 +684,13 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     else:
                         gate.reset()
                     dets: list[Detection] = []
+                    stills: list[Detection] = []
                     if look:
                         t0 = time.monotonic()
-                        dets = detector.detect(frame) if mode == "standby" else detect_fast(frame)
+                        dets, stills = still.split(started, frame, detector.detect(frame) if mode == "standby" else detect_fast(frame))
+                        # 遊ぶ範囲に近い「人」は、動かなくても人として扱う（光の通り道にいるかもしれない）
+                        near = [x for x in stills if x.label == "person" and (p is None or rect_near_polygon(x.box, p.area, PERSON_NEAR * size[0]))]
+                        dets, stills = dets + near, [x for x in stills if x not in near]
                         ms = (time.monotonic() - t0) * 1000
                         shared.detect_ms = 0.9 * shared.detect_ms + 0.1 * ms if shared.detect_ms else ms
                         checked_at = started
@@ -689,13 +698,15 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     if p is not None and (look or dark):
                         # 実際に撮影されたおおよその時刻。暗くて露光を延ばしている間は、その分だけ前になる
                         t = arrived - p.latency - max(0.0, camera.frame_interval_s - NORMAL_INTERVAL_S) / 2
-                        p.tracker.update(t, [x for x in dets if x.label == "cat"])
+                        p.tracker.update(t, [x for x in dets if x.label == "cat"], [x for x in stills if x.label == "cat"])
                     with shared.lock:
                         shared.video_lost = False
                         if mode != "off":
                             shared.frame_at = arrived
                         if any(x.label == "person" for x in dets):
                             shared.person_seen_at = arrived
+                        for x in stills:
+                            shared.ignored_at[x.label] = arrived
                         shared.fps = 0.8 * shared.fps + 0.2 / max(now - last, 1e-3)
                         cmd, fps = shared.cmd, shared.fps
                     last = now

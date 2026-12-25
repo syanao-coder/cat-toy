@@ -74,8 +74,11 @@ class CatTracker:
         self._hits = 0
         self._others: list[tuple[float, tuple[float, float, float, float]]] = []  # (見た時刻, 外接矩形)
 
-    def update(self, t: float, detections: list[Detection]) -> None:
+    def update(self, t: float, detections: list[Detection], still: list[Detection] | tuple = ()) -> None:
+        """still は、動かない物とみなした検出。追いかけないが、眠っている猫かもしれないので光は当てない。"""
         with self._lock:
+            if still:
+                self._others = [(t0, b) for t0, b in self._others if not any(_overlap(b, d.box) for d in still)] + [(t, d.box) for d in still]
             if not detections:
                 if self._center is not None and t - self._last_seen > self.lost_timeout_s:
                     self._center = None
