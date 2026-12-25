@@ -47,12 +47,13 @@
 #include "esp_core_dump.h"
 #include "esp_flash.h"
 #include "esp_http_server.h"
+#include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "servo_motion.h"
 #include "secrets.h"  // secrets.example.h をコピーして作る（Wi-Fi の SSID・パスワードなど）
 
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.6.1"
 
 // NAS が書き込む前に「このリポジトリのファームウェアか」「版とビルド日時」を確かめるための目印。消さないこと。
 // （目印のないファームウェアには遠隔更新や自動の巻き戻しが入っておらず、書き込むと設置したまま戻せなくなるため）
@@ -405,6 +406,12 @@ static esp_err_t captureHandler(httpd_req_t *req) {
   return res;
 }
 
+// カメラの処理（cam_task）の作業用メモリーが、いちばん少ないときに何バイト残っていたか。0 に近いと、あふれて再起動する
+static int camStackLeft() {
+  TaskHandle_t t = xTaskGetHandle("cam_task");
+  return t ? (int)uxTaskGetStackHighWaterMark(t) : -1;
+}
+
 static esp_err_t statusHandler(httpd_req_t *req) {
   static char json[2000];  // 状態を返すのはこのサーバーの 1 つの処理だけなので、使い回してよい
   const esp_partition_t *running = esp_ota_get_running_partition();
@@ -416,7 +423,7 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            "\"moving\":%d,\"speed\":%d,\"accel\":%d,\"phase\":%d,"
            "\"reset\":\"%s\",\"boots\":%lu,\"brownouts\":%lu,\"crashes\":%lu,\"power_ons\":%lu,"
            "\"last\":{\"known\":%d,\"planned\":%d,\"uptime_s\":%lu,\"servo\":%d,\"moving\":%d,\"laser\":%d},"
-           "\"cam\":{\"gain\":%d,\"night\":%d,\"level\":%d,\"gain_max\":%d,\"night_max\":%d,\"quality\":%d},"
+           "\"cam\":{\"gain\":%d,\"night\":%d,\"level\":%d,\"gain_max\":%d,\"night_max\":%d,\"quality\":%d,\"stack\":%d},"
            "\"reset_code\":%d,\"crash\":%s}",
            FW_VERSION, __DATE__, __TIME__, running ? running->label : "?", millis() / 1000, wired ? "eth" : "wifi",
            wired ? 0 : WiFi.RSSI(), wired ? "" : wifiSsid.c_str(), netIp().toString().c_str(), netMac().c_str(), laserOn ? 1 : 0, servoOn ? 1 : 0,
@@ -429,7 +436,7 @@ static esp_err_t statusHandler(httpd_req_t *req) {
            (unsigned long)powerOnCount, lastState.magic ? 1 : 0, lastState.flags & F_PLANNED ? 1 : 0,
            (unsigned long)lastState.uptimeS, lastState.flags & F_SERVO ? 1 : 0, lastState.flags & F_MOVING ? 1 : 0,
            lastState.flags & F_LASER ? 1 : 0,
-           camGain, camNight, camLevel, camGainMax, camNightMax, camQuality, (int)resetReason, crashJson);
+           camGain, camNight, camLevel, camGainMax, camNightMax, camQuality, camStackLeft(), (int)resetReason, crashJson);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -710,6 +717,9 @@ static void startHttp() {
 
 // ---------------------------------------------------------------- 初期化
 static bool startCamera() {
+  // カメラの部品は、映像の受け渡しがたまたま重なると警告文を出す（1 枚捨てるだけで、害はない）。ところが、その処理の
+  // 作業用メモリーは 2 KB しかなく、文を組み立てるだけであふれて再起動する（0.6.0 で起きた）。文を出さないようにする
+  esp_log_level_set("cam_hal", ESP_LOG_NONE);
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
   c.ledc_timer = LEDC_TIMER_0;
