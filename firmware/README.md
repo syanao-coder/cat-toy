@@ -89,7 +89,7 @@
    スケッチのフォルダの `build/esp32.esp32.esp32s3/` に `cattoy_esp32.ino.bin` ができる
    （`merged.bin` や `bootloader.bin` ではなく、この `.ino.bin` を使う）。
 2. 次のどれかで送る。
-   - **操作画面**: PC やスマホで `http://<NAS の IP>:8090/` を開き、「メンテナンス（ESP32）」から `.ino.bin` を選んで書き換える。
+   - **操作画面**: PC やスマホで `http://<NAS の IP>:8091/` を開き、「メンテナンス（ESP32）」から `.ino.bin` を選んで書き換える。
    - **NAS のコマンド**: ファイルを `docker/data/` に置いてから
      `docker compose -f docker/compose.yml run --rm cattoy esp32-update /data/cattoy_esp32.ino.bin`
    - **Arduino IDE から直接**: 「ツール → ポート」に出るネットワークポート（`cattoy at 192.168.x.x`）を選んで書き込む
