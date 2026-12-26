@@ -56,5 +56,5 @@ person_safety = true    # 人が写っている間は消灯
 # no_go_zones = [[0.7, 0.05, 0.95, 0.4]]
 
 [runtime]
-web_port = 8080            # 操作画面（コンテナの外からは compose.yml で 8090 番に出している）
+web_port = 8080            # 操作画面（コンテナの外からは compose.yml で 8091 番に出している）
 standby_interval_s = 1.0   # 猫がいない間は 1 秒に 1 回だけ認識する

@@ -49,7 +49,7 @@
 | 2. ESP32 に書き込む | Arduino IDE で `firmware/cattoy_esp32` を書き込む | [firmware/README.md](firmware/README.md) |
 | 3. NAS にアプリを作る | Container Station に [YAML](docker/qnap-app.yml) を貼り付ける（2 行だけ書き換え） | [docs/nas.md](docs/nas.md) の 1〜2 |
 | 4. 調整する | 操作画面の映像の上で、遊ばせたい所を囲む → 位置合わせ（自動） | [docs/nas.md](docs/nas.md) の 3 |
-| 5. スマホから使う | `http://<NAS の IP>:8090/` をホーム画面に追加 | [docs/nas.md](docs/nas.md) の 4 |
+| 5. スマホから使う | `http://<NAS の IP>:8091/` をホーム画面に追加 | [docs/nas.md](docs/nas.md) の 4 |
 
 NAS がない場合は、Raspberry Pi 1 台で完結させる構成でも動きます（[docs/raspberry-pi.md](docs/raspberry-pi.md)）。
 

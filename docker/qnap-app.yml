@@ -9,7 +9,7 @@ services:
     container_name: cattoy
     restart: unless-stopped
     ports:
-      - "8090:8080"                            # 操作画面 → http://<NAS の IP>:8090/
+      - "8091:8080"                            # 操作画面 → http://<NAS の IP>:8091/
     volumes:
       - /share/Container/cattoy:/data          # 位置合わせの結果・遊んだ記録などの保存先（なければ作られる）
     environment:

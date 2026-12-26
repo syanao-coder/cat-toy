@@ -13,7 +13,7 @@ services:
     container_name: cattoy
     restart: unless-stopped
     ports:
-      - "8090:8080"                       # スマホ用の操作画面（NAS の 8080 は QTS の管理画面が使うので 8090 で公開）
+      - "8091:8080"                       # スマホ用の操作画面（NAS の 8080 は QTS の管理画面が使うので 8091 で公開）
     volumes:
       - ./data:/data                      # config.toml・calibration.json・models/・state.json
     environment:
