@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -48,10 +49,11 @@ class StillObjects:
         self._seen: list[_Seen] = []
 
     @staticmethod
-    def _differs(box, ref: np.ndarray, now: np.ndarray, limits: tuple[float, float, float]) -> bool:
+    def _differs(box, ref: np.ndarray, now: np.ndarray, limits: tuple[float, float, float], lit: np.ndarray) -> bool:
         d = now - ref
         d -= np.median(d)  # 画面全体の明るさの変化は除く
         noise = 1.48 * float(np.median(np.abs(d)))
+        d[lit] = 0.0
         limit = min(max(limits[0], limits[1] * noise), limits[2])
         h, w = now.shape
         x1, y1 = max(int(box[0] // CELL), 0), max(int(box[1] // CELL), 0)
@@ -59,8 +61,13 @@ class StillObjects:
         part = np.abs(d[y1:y2, x1:x2])
         return part.size == 0 or bool((part > limit).any())
 
-    def split(self, t: float, bgr: np.ndarray, detections: list[Detection]) -> tuple[list[Detection], list[Detection]]:
-        """検出を（生き物かもしれない物, 動かない物）に分ける。検出がないときも、映像の平均のために毎回呼ぶ。"""
+    def split(
+        self, t: float, bgr: np.ndarray, detections: list[Detection], dots: Iterable[tuple[float, float]] = ()
+    ) -> tuple[list[Detection], list[Detection]]:
+        """検出を（生き物かもしれない物, 動かない物）に分ける。検出がないときも、映像の平均のために毎回呼ぶ。
+
+        dots: レーザーが少し前から今までに照らした所。光が通っただけで「変わった」とみなさないように、そのまわりは比べない。
+        """
         if self.after_s <= 0:
             return list(detections), []
         import cv2
@@ -73,10 +80,14 @@ class StillObjects:
             self._seen.clear()
         self._recent.append(small)
         mean = np.mean(self._recent, axis=0)
+        lit = np.zeros(small.shape, bool)
+        for x, y in dots:
+            i, j = max(int(y // CELL), 0), max(int(x // CELL), 0)
+            lit[max(i - 1, 0):i + 2, max(j - 1, 0):j + 2] = True
         live, still = [], []
         for d in detections:
             near = [s for s in self._seen if s.label == d.label and _iou(s.box, d.box) >= 0.5]
-            if any(self._differs(s.box, s.ref, small, self.ONE) or self._differs(s.box, s.ref, mean, self.MEAN) for s in near):  # 1 つでも変わっていれば、そこには何かいる
+            if any(self._differs(s.box, s.ref, small, self.ONE, lit) or self._differs(s.box, s.ref, mean, self.MEAN, lit) for s in near):  # 1 つでも変わっていれば、そこには何かいる
                 self._seen = [s for s in self._seen if not any(s is n for n in near)]
                 near = []
             if not near:

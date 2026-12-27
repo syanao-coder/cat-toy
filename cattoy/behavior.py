@@ -3,7 +3,7 @@
 ハードウェアには依存せず、「今どこを照らすか / 点灯するか」だけを返す。
 
 全体の状態 (Mode)
-    IDLE      猫を待つ（消灯）
+    IDLE      猫を待つ（消灯。idle_lure なら、点けたまま動いて誘う）
     PLAY      遊ぶ
     FINISH    終了の演出（finish_point へ誘導して消灯）
     COOLDOWN  休憩（消灯）
@@ -28,42 +28,17 @@ from __future__ import annotations
 import logging
 import math
 import random
-from dataclasses import dataclass
-from enum import Enum
 
+from .command import Command, Mode, Move
 from .config import PlayConfig
 from .geometry import (
     Point, Rect, centroid, clamp_to_polygon, dist, expand_rect, move_towards, point_in_polygon, point_in_rect,
     push_out_of_rect, unit,
 )
+from .roam import Roamer
 from .tracker import CatState
 
 log = logging.getLogger(__name__)
-
-
-class Mode(str, Enum):
-    IDLE = "idle"
-    PLAY = "play"
-    FINISH = "finish"
-    COOLDOWN = "cooldown"
-
-
-class Move(str, Enum):
-    LEAD = "lead"
-    LURE = "lure"
-    DART = "dart"
-    FREEZE = "freeze"
-    ESCAPE = "escape"
-    HIDE = "hide"
-
-
-@dataclass
-class Command:
-    laser_on: bool
-    target: Point | None  # 照準（画像ピクセル座標）。None ならサーボを動かさない
-    mode: Mode
-    move: Move | None = None
-    reason: str = ""
 
 
 # 各動きの継続時間（秒）の範囲
@@ -84,6 +59,7 @@ _CAUGHT_S = (0.25, 0.6)  # 捕まえさせておく時間
 _ON_CAT_S = 1.5  # 猫の体の上から逃げられないとき、点けておく時間の上限
 _FIRST_AIM_S = 0.7  # 遊び始めに、サーボが最初の位置へ着くのを待つ時間（ESP32 も、動かし始めの 0.7 秒は点けない）
 _DARK_MOVE_S = 2.0  # 消灯したままサーボを動かしてよい時間（別の場所へ移るとき）。これより長く消えるなら、サーボも止める
+_LURE_HOLD_AGE_S = 1.0  # 誘っている間に猫らしい物を見つけたら、確認できるまで止まって待つ。これだけ見えなければ、また動く
 _FINISH_WIGGLE_S = 3.0
 _FINISH_TIMEOUT_S = 20.0
 
@@ -135,6 +111,9 @@ class PlayBehavior:
         self._cat_still_s = 0.0  # 猫が止まっている秒数
         self._on_cat_since: float | None = None  # 光が猫の体の上に乗った時刻
         self._aim_until = -math.inf  # 止めた後、点ける前に狙いを合わせ終わる時刻
+        self.roamer = Roamer(image_size, self.rng)  # 猫がいない間に、光って誘う動き
+        self._lured_at = -math.inf  # 最後に、誘うために点いていた時刻
+        self._break_s = 0.0  # 今の遊びが終わった後の休憩の長さ
         self.no_go: list[Rect] = []
         self.set_no_go_zones(no_go or [])
 
@@ -162,17 +141,26 @@ class PlayBehavior:
 
     def shorten_cooldown(self, now: float) -> None:
         """休憩の長さの設定を短くしたとき、今の休憩にも反映する（長くした分は次の休憩から）。"""
-        self.cooldown_until = min(self.cooldown_until, now + self.cfg.cooldown_s)
+        self.cooldown_until = min(self.cooldown_until, now + (self.cfg.cooldown_s if self.takes_breaks else 0.0))
+
+    @property
+    def takes_breaks(self) -> bool:
+        """1 回の長さまで遊んだら休憩するか。間欠運転では、動かす・休むの繰り返しがその代わりになる。"""
+        return self.cfg.cooldown_s > 0 and not self.cfg.interval
 
     # ------------------------------------------------------------------ 外部 API
 
     def step(
-        self, now: float, cat: CatState | None, person: bool = False, active_time: bool = True, blocked: str | None = None
+        self, now: float, cat: CatState | None, person: bool = False, active_time: bool = True, blocked: str | None = None,
+        rest: str = "動作時間外",
     ) -> Command:
-        """1 刻み進める。blocked: 遊びとは別の事情（映像が途切れたなど）で点けられない理由。"""
+        """1 刻み進める。
+
+        blocked: 遊びとは別の事情（映像が途切れたなど）で点けられない理由。rest: active_time でないときの、その理由。
+        """
         if blocked is None and person and self.cfg.person_safety:
             blocked = "人を検出したため消灯"
-        return self._still_while_dark(now, self._step(now, cat, active_time, blocked))
+        return self._still_while_dark(now, self._step(now, cat, active_time, blocked, rest))
 
     def _still_while_dark(self, now: float, cmd: Command) -> Command:
         """光っていないのにサーボだけが動き続けないようにする。止めた後は、狙いを合わせてから点ける。"""
@@ -192,7 +180,7 @@ class PlayBehavior:
                 self._held, cmd.target = True, None
         return cmd
 
-    def _step(self, now: float, cat: CatState | None, active_time: bool, blocked: str | None) -> Command:
+    def _step(self, now: float, cat: CatState | None, active_time: bool, blocked: str | None, rest: str) -> Command:
         cfg = self.cfg
         dt = 0.0 if self._last_t is None else min(max(now - self._last_t, 0.0), 0.2)
         self._last_t = now
@@ -214,17 +202,13 @@ class PlayBehavior:
             self._set_mode(Mode.IDLE, now)
 
         if self.mode is Mode.IDLE:
-            reason = None
-            if cat is None:
-                reason = "猫を待っています"
-            elif not active_time:
-                reason = "動作時間外"
-            elif blocked:
-                reason = blocked
+            reason = rest if not active_time else blocked
+            if reason is None and cfg.idle_lure and (cat is None or not self._confirmed(cat)):
+                return self._lure_idle(now, cat)
             if cat is None or reason is not None:
                 self._aimed_at = None
-                return self._off(reason or "")
-            if cat.visible_for < cfg.start_delay_s or cat.hits < cfg.start_hits:
+                return self._off("猫を待っています" if cat is None and active_time else reason or "")
+            if not self._confirmed(cat):
                 if cat.hits < 2:  # 1 回だけの見間違いでは、サーボを動かさない
                     return self._off("猫を確認中")
                 return self._aim_ahead(now, cat)
@@ -232,18 +216,26 @@ class PlayBehavior:
             aimed = self.dot if self._aimed_at is not None and not self._in_keepout(self.dot, cat) else None
             self._aimed_at = None
             self._set_mode(Mode.PLAY, now)
-            self._begin(Move.HIDE, now, cat, duration=max(_FIRST_AIM_S - waited, 0.0) if aimed else _FIRST_AIM_S)  # 消灯したまま最初の位置へ移動
-            if aimed is not None:
-                self.anchor = aimed
+            if now - self._lured_at > 0.2:  # 光って誘っていたときは、消さずにそのまま始める
+                self._begin(Move.HIDE, now, cat, duration=max(_FIRST_AIM_S - waited, 0.0) if aimed else _FIRST_AIM_S)  # 消灯したまま最初の位置へ移動
+                if aimed is not None:
+                    self.anchor = aimed
 
         if self.mode is Mode.PLAY:
             if cat is None:
+                lit = self.move is not Move.HIDE
                 self._set_mode(Mode.IDLE, now)
+                if cfg.idle_lure and active_time and not blocked:
+                    if lit:
+                        self.roamer.take_over(now, self.dot)
+                    return self._lure_idle(now, None)
                 return self._off("猫を見失いました")
             if blocked and active_time:  # 点けられない間は、サーボも止めて待つ。遊んだ時間にも数えない
                 return self._off(blocked)
             self.played_s += dt
-            if not active_time or self.played_s >= cfg.session_max_s:
+            tired = self.takes_breaks and self.played_s >= cfg.session_max_s
+            if tired or not active_time:
+                self._break_s = cfg.cooldown_s if tired else 0.0  # 時間帯や間欠の区切りで終わるときは、休憩を足さない
                 self._set_mode(Mode.FINISH, now)
             else:
                 return self._safety(now, self._play(now, dt, cat), cat)
@@ -253,6 +245,21 @@ class PlayBehavior:
         return self._off(blocked) if blocked and cmd.target is not None else cmd
 
     # ------------------------------------------------------------------ 内部
+
+    def _confirmed(self, cat: CatState) -> bool:
+        return cat.visible_for >= self.cfg.start_delay_s and cat.hits >= self.cfg.start_hits
+
+    def _lure_idle(self, now: float, cat: CatState | None) -> Command:
+        """猫がいない間、点けたまま範囲の中を動いて誘う。猫らしい物が見えたら、確認できるまでその場で止まって待つ。"""
+        self._aimed_at = None
+        hold = cat is not None and cat.hits >= 2 and cat.age < _LURE_HOLD_AGE_S
+        cmd = self.roamer.step(now, self.area, self.no_go, hold)
+        if cmd.target is None:
+            return self._off(cmd.reason)
+        self.dot = cmd.target
+        if cmd.laser_on:
+            self._lured_at = now
+        return self._safety(now, Command(cmd.laser_on, self.dot, self.mode, None, "猫を確認中" if hold else "光って誘っています"), cat)
 
     def _aim_ahead(self, now: float, cat: CatState) -> Command:
         """猫を確認している間に、消灯したまま最初の位置へ向けておく（確認できたらすぐ始められるように）。"""
@@ -273,8 +280,8 @@ class PlayBehavior:
         self._finish_reached_at = None
 
     def _enter_cooldown(self, now: float) -> Command:
-        self._set_mode(Mode.COOLDOWN, now)
-        self.cooldown_until = now + self.cfg.cooldown_s
+        self._set_mode(Mode.COOLDOWN if self._break_s > 0 else Mode.IDLE, now)
+        self.cooldown_until = now + self._break_s
         self.played_s = 0.0
         return self._off("セッション終了")
 

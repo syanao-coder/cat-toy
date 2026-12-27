@@ -328,7 +328,7 @@ def test_play_settings_take_effect_at_once(running, tmp_path):
     now = dt.datetime.now()
     later = "-".join((now + dt.timedelta(hours=h)).strftime("%H:%M") for h in (2, 3))
     r = post(base, "/api/play-settings", {"active_hours": later, "session_max_s": 420, "cooldown_s": 900})
-    assert r == {"ok": True, "active_hours": later, "session_max_s": 420.0, "cooldown_s": 900.0}
+    assert r["ok"] and (r["active_hours"], r["session_max_s"], r["cooldown_s"]) == (later, 420.0, 900.0)
     st = get(base, "/api/status")
     assert (st["in_active_hours"], st["session_max_s"], st["cooldown_s"]) == (False, 420.0, 900.0)
     post(base, "/api/play-settings", {"active_hours": ""})  # 送った項目だけが変わる

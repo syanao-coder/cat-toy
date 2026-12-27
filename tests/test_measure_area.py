@@ -243,7 +243,7 @@ def test_still_lookalike_does_not_block(running, monkeypatch):  # noqa: F811
     post(base, "/api/calibrate")
     assert finished(base)["maintenance"]["result"]["ok"]
     post(base, "/api/play-area", {"area": ratio(box(180, 180, 460, 380))})
-    monkeypatch.setattr("cattoy.still.StillObjects.split", lambda self, t, frame, dets: ([], list(dets)))
+    monkeypatch.setattr("cattoy.still.StillObjects.split", lambda self, t, frame, dets, dots=(): ([], list(dets)))
     monkeypatch.setattr(calibrate, "BLOCKED_S", 0.3)
     monkeypatch.setattr(NoCat, "detect", lambda self, frame: [Detection("person", 0.9, (520, 200, 600, 300))])
     post(base, "/api/calibrate", {"area": True})

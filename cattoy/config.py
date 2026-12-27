@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import dataclasses
-import datetime as _dt
 import json
 import logging
 import os
@@ -15,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from . import schedule
 from .geometry import crosses_itself
 
 log = logging.getLogger(__name__)
@@ -100,13 +100,19 @@ class CalibrationConfig:
 class PlayConfig:
     # --- セッション ---
     session_max_s: float = 600.0  # 1回の遊びの最大時間
-    cooldown_s: float = 1800.0  # 遊んだ後の休憩時間
+    cooldown_s: float = 1800.0  # 遊んだ後の休憩時間（0 なら休憩せず、猫がいる限り続ける）
     start_delay_s: float = 0.6  # 猫がこの秒数見え続けて、
     start_hits: int = 4  # この回数以上見つかったら開始（誤検出対策）
     lost_timeout_s: float = 4.0  # 猫を見失ってこの秒数でレーザー停止
     reset_after_s: float = 300.0  # 猫がこの秒数いなければ遊んだ時間をリセット
-    active_hours: str = "07:00-23:00"  # 動作する時間帯。空文字なら常時
+    # 動作する時間帯。空文字なら常時。"月火水木金 18:00-22:00, 土日 10:00-22:00" のように、いくつでも曜日ごとに書ける
+    active_hours: str = "07:00-23:00"
+    # 間欠運転: interval_on_s 動かして interval_off_s 休む、をくり返す（光りっぱなしでも効く）。使う間は session_max_s と cooldown_s を使わない
+    interval: bool = False
+    interval_on_s: float = 600.0
+    interval_off_s: float = 1200.0
     person_safety: bool = True  # 人を検出している間はレーザー消灯（操作画面で切り替えられる）
+    idle_lure: bool = False  # 猫がいない間も、消さずに動き続けて誘う（カメラに写らない所にいる猫を呼ぶ）。操作画面で切り替えられる
     # 光りっぱなし: 猫や人の判定を使わず、点けたまま動かし続ける（遊ぶ範囲・禁止エリア・動作時間帯だけ守る）。操作画面で切り替えられる
     always_on: bool = False
 
@@ -194,7 +200,7 @@ def load_config(path: str | Path | None) -> Config:
             raise ValueError(f"不明なセクションです: [{key}]")
         kwargs[key] = _fill(_SECTIONS[key], value, key)
     cfg = Config(**kwargs, base_dir=path.resolve().parent)
-    parse_active_hours(cfg.play.active_hours)  # 書式チェック
+    schedule.parse(cfg.play.active_hours)  # 書式チェック
     cfg.play.play_area = normalize_area(cfg.play.play_area)
     cfg.play.no_go_zones = normalize_zones(cfg.play.no_go_zones)
     return cfg
@@ -298,27 +304,19 @@ def normalize_area(raw: Any) -> list[list[float]]:
 # 操作画面から変えてよい設定（セクション → 項目）
 UI_EDITABLE = {
     "servo": ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home"),
-    "play": ("always_on", "person_safety", "play_area", "no_go_zones", "active_hours", "session_max_s", "cooldown_s"),
+    "play": (
+        "always_on", "idle_lure", "person_safety", "play_area", "no_go_zones",
+        "active_hours", "interval", "interval_on_s", "interval_off_s", "session_max_s", "cooldown_s",
+    ),
 }
 
 
-def normalize_hours(raw: Any) -> str:
-    """動作する時間帯を "07:00-23:00" の形にそろえる（"" は一日中）。おかしければ ValueError。"""
-    if not isinstance(raw, str):
-        raise ValueError("時間帯は 07:00-23:00 の形で指定してください")
-    hours = parse_active_hours(raw)
-    if hours is None:
-        return ""
-    if hours[0] == hours[1]:
-        raise ValueError("始まりと終わりが同じ時刻です。一日中にするときは「一日中」を選んでください")
-    return "-".join(t.strftime("%H:%M") for t in hours)
-
-
-def _seconds_between(name: str, lo: float, hi: float) -> Callable[[Any], float]:
+def _seconds_between(name: str, lo: float, hi: float, or_none: bool = False) -> Callable[[Any], float]:
+    """or_none: 0（なし）も許す。"""
     def check(raw: Any) -> float:
         value = float(raw)
-        if not lo <= value <= hi:
-            raise ValueError(f"{name}は {lo / 60:g}〜{hi / 60:g} 分で指定してください")
+        if not (lo <= value <= hi or or_none and value == 0):
+            raise ValueError(f"{name}は {'0（なし）か ' if or_none else ''}{lo / 60:g}〜{hi / 60:g} 分で指定してください")
         return value
 
     return check
@@ -333,12 +331,16 @@ def _yes_no(raw: Any) -> bool:
 # 保存・読み込みのときに値を確かめる関数（ないものは今の値と同じ型に変えるだけ）
 _UI_CHECK = {
     ("play", "always_on"): _yes_no,
+    ("play", "idle_lure"): _yes_no,
     ("play", "person_safety"): _yes_no,
     ("play", "play_area"): normalize_area,
     ("play", "no_go_zones"): normalize_zones,
-    ("play", "active_hours"): normalize_hours,
+    ("play", "active_hours"): schedule.normalize,
+    ("play", "interval"): _yes_no,
+    ("play", "interval_on_s"): _seconds_between("動かす長さ", 60, 12 * 3600),
+    ("play", "interval_off_s"): _seconds_between("休む長さ", 60, 12 * 3600),
     ("play", "session_max_s"): _seconds_between("1 回の長さ", 60, 3600),
-    ("play", "cooldown_s"): _seconds_between("休憩", 60, 12 * 3600),
+    ("play", "cooldown_s"): _seconds_between("休憩", 60, 12 * 3600, or_none=True),
 }
 
 
@@ -397,31 +399,7 @@ def load_full_config(path: str | Path, environ: Mapping[str, str] | None = None)
     if applied:
         log.info("環境変数で設定しました: %s", ", ".join(applied))
     apply_ui_settings(cfg)
-    parse_active_hours(cfg.play.active_hours)
+    schedule.parse(cfg.play.active_hours)
     cfg.play.play_area = normalize_area(cfg.play.play_area)
     cfg.play.no_go_zones = normalize_zones(cfg.play.no_go_zones)
     return cfg
-
-
-def parse_active_hours(spec: str) -> tuple[_dt.time, _dt.time] | None:
-    """"07:00-23:00" 形式を解析する。空文字なら None（常時動作）。"""
-    spec = spec.strip()
-    if not spec:
-        return None
-    try:
-        start_s, end_s = spec.split("-")
-        start = _dt.time.fromisoformat(start_s.strip())
-        end = _dt.time.fromisoformat(end_s.strip())
-    except ValueError as e:
-        raise ValueError(f"active_hours の書式が不正です（例: \"07:00-23:00\"）: {spec!r}") from e
-    return start, end
-
-
-def is_active_time(spec: str, now: _dt.time) -> bool:
-    hours = parse_active_hours(spec)
-    if hours is None:
-        return True
-    start, end = hours
-    if start <= end:
-        return start <= now < end
-    return now >= start or now < end  # 日をまたぐ指定（例: 22:00-02:00）

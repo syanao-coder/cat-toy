@@ -9,7 +9,7 @@ ESP32 とのやりとりが切れても（再起動・LAN の抜けなど）、�
 その間はレーザーを消す。IP アドレスが変わったときは、覚えている MAC アドレスを手がかりに探し直す。
 
 負荷を下げるため、映像スレッドは状況に応じて 3 段階で動く。
-  off      OFF・動作時間外・休憩中          映像も認識も止める（プレビューを見ている間だけ映像を取る）
+  off      OFF・動作時間外・間欠の休み・休憩中  映像も認識も止める（プレビューを見ている間だけ映像を取る）
   standby  ON で猫がいない                  standby_interval_s ごとに 1 枚だけ認識する
   active   猫がいる・遊んでいる              連続で認識する
 """
@@ -27,14 +27,16 @@ from collections import deque
 from pathlib import Path
 
 from . import __version__
-from .behavior import Command, Mode, PlayBehavior
+from .behavior import PlayBehavior
 from .calibration import Calibration, reach_polygon
-from .config import Config, is_active_time
+from .config import Config
 from .area import COVERED, REACH_SHRINK, Target, usable_area
+from .command import Command, Mode
 from .geometry import Point, Rect, expand_rect, point_in_rect, rect_near_polygon
 from .hardware import make_camera, make_laser, make_pantilt
 from .motion import MotionGate
 from .roam import Roamer
+from .schedule import WEEKDAYS, Interval, is_active, next_change, parse
 from .still import StillObjects
 from .tracker import CatTracker, Detection
 
@@ -51,6 +53,10 @@ VIDEO_RETRY_S = 1.0  # ESP32 の映像が取れなかったとき、次に試す
 NORMAL_INTERVAL_S = 0.04  # 明るいときの、映像が届く間隔（位置合わせで測る遅れは、このときの値とみなす）
 SEARCH_AFTER_S = 20.0  # ESP32 とこれだけつながらなければ、LAN の中を探し直す
 SEARCH_EVERY_S = 120.0  # 見つからないとき、次に探すまでの時間
+START_LATE_S = 600.0  # 「始める」タイマーの時刻にアプリが止まっていて、これより遅れたら、始めずに取り消す（忘れたころに光り出さないように）
+TIMER_MAX_MIN = 24 * 60
+PLAY_TIMES = ("active_hours", "interval", "interval_on_s", "interval_off_s", "session_max_s", "cooldown_s")
+DOT_TRAIL_S = 2.5  # 動かない物の見分けで、光が通った跡とみなす時間（映像の遅れと、平均に使う数枚の分を含む）
 
 
 def load_calibration(cfg: Config, image_size: tuple[int, int]) -> Calibration:
@@ -137,7 +143,7 @@ def finish_point(cfg: Config, image_size: tuple[int, int]) -> Point | None:
 
 
 class StateStore:
-    """ON/OFF と、日ごとの遊んだ時間を保存する（再起動しても引き継ぐ）。"""
+    """ON/OFF と、止める・始めるタイマー、日ごとの遊んだ時間を保存する（再起動しても引き継ぐ）。"""
 
     SAVE_INTERVAL_S = 30.0
 
@@ -145,6 +151,8 @@ class StateStore:
         self.path = path
         self._lock = threading.Lock()
         self.enabled = True
+        self.stop_at: float | None = None  # 止める時刻（time.time() の値。タイマーを使っていなければ None）
+        self.start_at: float | None = None  # 始める時刻
         self.play_log: dict[str, float] = {}
         self._dirty = False
         self._saved_at = time.monotonic()
@@ -152,16 +160,63 @@ class StateStore:
             data = json.loads(path.read_text(encoding="utf-8"))
             self.enabled = bool(data.get("enabled", True))
             self.play_log = {k: float(v) for k, v in data.get("play_log", {}).items()}
+            self.stop_at, self.start_at = (float(v) if (v := data.get(k)) is not None else None for k in ("stop_at", "start_at"))
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as e:
             log.warning("%s を読めません（初期状態で始めます）: %s", path, e)
 
     def set_enabled(self, on: bool) -> None:
+        """人が ON/OFF を押した。OFF ならタイマーは両方やめる（ひとりでに光り出さないように）。ON なら「始める」だけやめる。"""
         with self._lock:
             if on != self.enabled:
                 log.info("%s にしました", "ON" if on else "OFF")
             self.enabled = on
+            self.start_at = None
+            if not on:
+                self.stop_at = None
+            self._dirty = True
+        self.save()
+
+    def set_timer(self, kind: str, at: float | None) -> None:
+        """止める（"stop"）・始める（"start"）時刻を決める。None なら取り消す。
+
+        今が ON なら「止める → 始める」、OFF なら「始める → 止める」の順にだけ決められる。
+        """
+        with self._lock:
+            times = {"stop": self.stop_at, "start": self.start_at, kind: at}
+            first, second = ("stop", "start") if self.enabled else ("start", "stop")
+            name = {"stop": "「止める」", "start": "「始める」"}
+            if times[first] is None:
+                if kind == second and at is not None:
+                    raise ValueError(f"今は {'ON' if self.enabled else 'OFF'} です。先に{name[first]}タイマーを入れてください")
+                times[second] = None  # 先のほうを取り消したら、後のほうも意味がなくなる
+            elif times[second] is not None and times[second] <= times[first]:
+                other = first if kind == second else second
+                order = "後" if kind == second else "前"
+                raise ValueError(f"{name[kind]}時刻は、{name[other]}時刻（{dt.datetime.fromtimestamp(times[other]):%H:%M}）より{order}にしてください")
+            self.stop_at, self.start_at = times["stop"], times["start"]
+            self._dirty = True
+        log.info("タイマー: %s", "・".join(f"{dt.datetime.fromtimestamp(t):%m/%d %H:%M} に{'止める' if k == 'stop' else '始める'}" for k, t in times.items() if t) or "なし")
+        self.save()
+
+    def tick(self, now: float) -> None:
+        """時刻が来たタイマーを働かせる（制御ループが毎回呼ぶ）。"""
+        if min(self.stop_at or now + 1, self.start_at or now + 1) > now:
+            return
+        with self._lock:
+            for at, kind in sorted((t, k) for k, t in (("stop", self.stop_at), ("start", self.start_at)) if t is not None and t <= now):
+                if kind == "stop":
+                    self.enabled, self.stop_at = False, None
+                    log.info("タイマーで OFF にしました")
+                else:
+                    self.start_at = None
+                    if now - at > START_LATE_S:
+                        log.warning("「始める」時刻を %.0f 分過ぎていたので、始めずに取り消しました", (now - at) / 60)
+                        self.stop_at = self.stop_at if self.enabled else None
+                    else:
+                        self.enabled = True
+                        log.info("タイマーで ON にしました")
             self._dirty = True
         self.save()
 
@@ -195,7 +250,7 @@ class StateStore:
                 return
             cutoff = (dt.date.today() - dt.timedelta(days=90)).isoformat()
             self.play_log = {k: v for k, v in self.play_log.items() if k >= cutoff}
-            data = {"enabled": self.enabled, "play_log": {k: round(v, 1) for k, v in self.play_log.items()}}
+            data = {"enabled": self.enabled, "stop_at": self.stop_at, "start_at": self.start_at, "play_log": {k: round(v, 1) for k, v in self.play_log.items()}}
             self._dirty = False
             self._saved_at = time.monotonic()
         try:
@@ -246,6 +301,7 @@ class _Shared:
         self.cmd: Command | None = None
         self.person = PersonWatch()
         self.ignored_at: dict[str, float] = {}  # 動かない物とみなして除いた種類 → 最後に見た時刻
+        self.dots: deque[tuple[float, Point]] = deque(maxlen=300)  # 照らした所の跡（時刻, 位置）
         self.fps = 0.0
         self.detect_ms = 0.0  # 1 枚の認識にかかる時間（ならした値）
         self.vision = "off"
@@ -337,18 +393,47 @@ class Maintenance:
             self.message = msg
 
 
-def state_label(enabled: bool, active: bool, mode: Mode, cooldown_left: float) -> str:
+def state_label(enabled: bool, rest: str | None, mode: Mode, cooldown_left: float) -> str:
+    """rest: ON でも、いま動かさない理由（時間帯の外・間欠の休み）。"""
     if not enabled:
         return "停止中"
-    if not active:
-        return "動作時間外"
+    if rest:
+        return rest
     if mode is Mode.COOLDOWN:
-        return f"休憩中（あと {max(1, round(cooldown_left / 60))} 分）"
+        return f"休憩中（あと {_minutes(cooldown_left)} 分）"
     if mode is Mode.PLAY:
         return "遊んでいます"
     if mode is Mode.FINISH:
         return "おしまいの合図中"
     return "猫を待っています"
+
+
+def _minutes(seconds: float) -> int:
+    return max(1, round(seconds / 60))
+
+
+def clock_text(at: dt.datetime, now: dt.datetime) -> str:
+    """「18:00」「明日 7:00」「土曜 10:00」のような書き方。"""
+    days = (at.date() - now.date()).days
+    day = "" if days == 0 else "明日 " if days == 1 else f"{WEEKDAYS[at.weekday()]}曜 "
+    return f"{day}{at.hour}:{at:%M}"
+
+
+def timer_time(data: dict, now: dt.datetime) -> dt.datetime:
+    """操作画面から送られた「何分後（in_min）」か「何時何分（at。過ぎていれば明日）」を、時刻にする。"""
+    if data.get("at") is not None:
+        try:
+            at = dt.datetime.combine(now.date(), dt.time.fromisoformat(str(data["at"])))
+        except ValueError:
+            raise ValueError("時刻は 21:30 の形で指定してください") from None
+        return at if at > now else at + dt.timedelta(days=1)
+    try:
+        minutes = float(data["in_min"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("何分後か、時刻を指定してください") from None
+    if not 1 <= minutes <= TIMER_MAX_MIN:
+        raise ValueError(f"1〜{TIMER_MAX_MIN} 分後（24 時間後まで）で指定してください")
+    return now + dt.timedelta(minutes=minutes)
 
 
 def _json_body(body: bytes) -> dict:
@@ -410,15 +495,41 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
         def split_still(t: float, frame, found: list[Detection], poly: list[Point] | None) -> tuple[list[Detection], list[Detection]]:
             """検出を（生き物かもしれない物, 動かない物）に分ける。poly（光を当てる所。なければ全体）のすぐ近くの「人」は、必ず人とみなす。"""
             with still_lock:
-                live, stills = still.split(t, frame, found)
+                live, stills = still.split(t, frame, found, [p for at, p in list(shared.dots) if t - at < DOT_TRAIL_S])
             near = [x for x in stills if x.label == "person" and (poly is None or rect_near_polygon(x.box, poly, PERSON_NEAR * size[0]))]
             return live + near, [x for x in stills if x not in near]
 
         def to_ratio(poly: list[Point]) -> list[list[float]]:
             return [[round(x / size[0], 4), round(y / size[1], 4)] for x, y in poly]
 
-        def active_now() -> bool:
-            return is_active_time(cfg.play.active_hours, dt.datetime.now().time())
+        interval = Interval()
+
+        def resting(now: float) -> str | None:
+            """ON でも、いま動かさない理由（時間帯の外・間欠の休み）。動かすときは None。"""
+            if not is_active(cfg.play.active_hours, dt.datetime.now()):
+                return "動作時間外"
+            phase = interval.phase(now)
+            return "間欠運転の休み" if phase and not phase[0] else None
+
+        def until_when(now: float) -> str:
+            """動かさない間の表示に付ける、いつまで休むか。"""
+            today = dt.datetime.now()
+            if not is_active(cfg.play.active_hours, today):
+                begin = next_change(cfg.play.active_hours, today)
+                return f"（次は {clock_text(begin, today)} から）" if begin else ""
+            phase = interval.phase(now)
+            return f"（あと {_minutes(phase[1])} 分）" if phase else ""
+
+        def timer_status() -> dict:
+            now = dt.datetime.now()
+            out: dict = {}
+            for kind, at in (("stop", store.stop_at), ("start", store.start_at)):
+                when = dt.datetime.fromtimestamp(at) if at is not None else None
+                out[kind] = {"at": clock_text(when, now), "left_s": max(0, round((when - now).total_seconds()))} if when else None
+                if kind == "start" and when and not is_active(cfg.play.active_hours, when):  # 始めても、時間帯の中に入るまでは光らない
+                    begin = next_change(cfg.play.active_hours, when)
+                    out[kind]["lit_from"] = clock_text(begin, now) if begin else None
+            return out
 
         def status() -> dict:
             now = time.monotonic()
@@ -426,7 +537,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 cmd, fps, vision, esp, person = shared.cmd, shared.fps, shared.vision, shared.esp32, shared.person.present(now)
                 video_lost, reboots = shared.video_lost, list(shared.reboots)
             p = play
-            active = active_now()
+            rest = resting(now)
             by_cat = p is not None and not cfg.play.always_on  # 遊びの進み具合を持つのは、猫に合わせるモードだけ
             mode = p.behavior.mode if by_cat else Mode.IDLE
             cooldown_left = max(0.0, p.behavior.cooldown_until - now) if by_cat else 0.0
@@ -442,14 +553,18 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 label = "映像が届くのを待っています"
             elif dark and vision != "off":
                 label = "暗すぎて見えません"
-            elif cfg.play.always_on and store.enabled and active:
+            elif cfg.play.always_on and store.enabled and not rest:
                 label = "光りっぱなしで動いています"
+            elif store.enabled and not rest and mode is Mode.IDLE and cmd and cmd.laser_on:
+                label = "光って猫を誘っています"
             else:
-                label = state_label(store.enabled, active, mode, cooldown_left)
+                label = state_label(store.enabled, rest and rest + until_when(now), mode, cooldown_left)
             s = cfg.servo
+            phase = interval.phase(now)
             return {
                 "enabled": store.enabled,
                 "always_on": cfg.play.always_on,
+                "idle_lure": cfg.play.idle_lure,
                 "person_safety": cfg.play.person_safety,
                 "label": label,
                 "mode": mode.value,
@@ -460,7 +575,13 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "person": person,
                 "ignored": sorted(k for k, at in dict(shared.ignored_at).items() if now - at < 10.0),
                 "active_hours": cfg.play.active_hours,
-                "in_active_hours": active,
+                "schedule": [{"days": w.days, "from": f"{w.start:%H:%M}", "to": f"{w.end:%H:%M}"} for w in parse(cfg.play.active_hours)],
+                "in_active_hours": is_active(cfg.play.active_hours, dt.datetime.now()),
+                "interval": {
+                    "on": cfg.play.interval, "on_s": cfg.play.interval_on_s, "off_s": cfg.play.interval_off_s,
+                    "moving": phase[0] if phase else None, "left_s": round(phase[1]) if phase else None,
+                },
+                "timer": timer_status(),
                 "vision": vision,
                 "fps": round(fps, 1),
                 "detector": detector.provider,
@@ -475,6 +596,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "latency_ms": round(p.latency * 1000) if p else 0,
                 "session_played_s": round(p.behavior.played_s) if p else 0,
                 "session_max_s": cfg.play.session_max_s,
+                "takes_breaks": bool(p and p.behavior.takes_breaks),
                 "cooldown_s": cfg.play.cooldown_s,
                 "cooldown_left_s": round(cooldown_left),
                 "today_play_s": round(store.today_play_s()),
@@ -676,6 +798,20 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             log.info("%sモードにしました", "光りっぱなしの" if cfg.play.always_on else "猫に合わせる")
             return {"ok": True, "always_on": cfg.play.always_on}
 
+        def set_idle_lure(body: bytes) -> dict:
+            """「猫に合わせる」で、猫がいない間も光って誘うか。"""
+            save_ui_settings(cfg, "play", {"idle_lure": _json_body(body).get("on")})
+            log.info("猫がいない間は%sようにしました", "光って誘う" if cfg.play.idle_lure else "消して待つ")
+            return {"ok": True, "idle_lure": cfg.play.idle_lure}
+
+        def set_timer(body: bytes) -> dict:
+            """止める・始めるタイマー。{"kind": "stop", "in_min": 30}・{"kind": "start", "at": "18:00"}・{"kind": "stop", "cancel": true}。"""
+            data = _json_body(body)
+            if data.get("kind") not in ("stop", "start"):
+                raise ValueError("kind は stop か start で指定してください")
+            store.set_timer(data["kind"], None if data.get("cancel") else timer_time(data, dt.datetime.now()).timestamp())
+            return {"ok": True, "timer": timer_status()}
+
         def set_person_safety(body: bytes) -> dict:
             """「猫に合わせる」で、人が写っている間は消すか。"""
             save_ui_settings(cfg, "play", {"person_safety": _json_body(body).get("on")})
@@ -693,9 +829,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             return {"ok": True, "zones": zones}
 
         def save_play_settings(body: bytes) -> dict:
-            """遊ぶ時間帯・1 回の長さ・休憩。送られた項目だけを変える。"""
+            """動く時間帯・間欠運転・1 回の長さ・休憩。送られた項目だけを変える。"""
             data = _json_body(body)
-            values = {k: data[k] for k in ("active_hours", "session_max_s", "cooldown_s") if k in data}
+            values = {k: data[k] for k in PLAY_TIMES if k in data}
             if not values:
                 raise ValueError("変える項目がありません")
             try:
@@ -705,7 +841,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             p = play
             if p is not None:
                 p.behavior.shorten_cooldown(time.monotonic())
-            saved = {k: getattr(cfg.play, k) for k in ("active_hours", "session_max_s", "cooldown_s")}
+            saved = {k: getattr(cfg.play, k) for k in PLAY_TIMES}
             log.info("操作画面から遊ぶ時間の設定を保存しました: %s", saved)
             return {"ok": True, **saved}
 
@@ -717,7 +853,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "/api/aim/stop": stop_aim,
                 "/api/servo-limits": save_servo_limits,
                 "/api/always-on": set_always_on,
+                "/api/idle-lure": set_idle_lure,
                 "/api/person-safety": set_person_safety,
+                "/api/timer": set_timer,
                 "/api/play-area": save_play_area,
                 "/api/no-go-zones": save_no_go_zones,
                 "/api/play-settings": save_play_settings,
@@ -813,7 +951,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             return {"host": host, "changed": host != before}
 
         def vision_mode(now: float, p: PlaySetup | None) -> str:
-            if p is None or not store.enabled or not active_now():
+            if p is None or not store.enabled or resting(now):
                 return "off"
             if cfg.play.always_on or p.behavior.mode is Mode.COOLDOWN:  # 光りっぱなしでは、猫や人の判定を使わない
                 return "off"
@@ -868,7 +1006,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     look = mode != "off" and not dark
                     if mode == "standby":
                         moved = gate.moved(frame)
-                        look = look and (moved or started - checked_at >= cfg.runtime.standby_interval_s)
+                        # 光って誘っている間は、来た猫に光が当たる前に気づけるように、毎回調べる
+                        look = look and (moved or cfg.play.idle_lure or started - checked_at >= cfg.runtime.standby_interval_s)
                     else:
                         gate.reset()
                     dets: list[Detection] = []
@@ -958,6 +1097,11 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             now = time.monotonic()
             dt_s, last_t = now - last_t, now
             p = play
+            store.tick(time.time())
+            interval.update(
+                now, cfg.play.interval and store.enabled and is_active(cfg.play.active_hours, dt.datetime.now()),
+                cfg.play.interval_on_s, cfg.play.interval_off_s,
+            )
             with maint.lock:
                 m_mode, idle, hold = maint.mode, now - maint.last_aim, maint.aim_hold
             if m_mode == "aim":
@@ -973,11 +1117,11 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 cmd = Command(False, None, Mode.IDLE, None, "位置合わせが必要です" if cal is None else "囲んだ範囲にレーザーが届きません")
                 laser.set(False)
             else:
-                always = cfg.play.always_on
-                if not (always and store.enabled):
+                always, rest = cfg.play.always_on, resting(now)
+                if not always or not store.enabled or rest:
                     roamer.stop()
                 if always and store.enabled:
-                    cmd = roamer.step(now, p.area, p.behavior.no_go) if active_now() else Command(False, None, Mode.IDLE, None, "動作時間外")
+                    cmd = Command(False, None, Mode.IDLE, None, rest) if rest else roamer.step(now, p.area, p.behavior.no_go)
                 elif store.enabled:
                     cat = p.tracker.state_at(now)
                     with shared.lock:
@@ -985,7 +1129,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         stale = now - shared.frame_at > VIDEO_STALE_S
                         dark = too_dark(shared.esp32, cfg.camera.min_level)
                     blocked = "映像が途切れたため消灯" if stale else "暗すぎて見えないため消灯" if dark else None
-                    cmd = p.behavior.step(now, cat, person, active_now(), blocked)
+                    cmd = p.behavior.step(now, cat, person, rest is None, blocked, rest or "")
                     if cmd.mode is Mode.PLAY and cmd.target is not None:  # 点けられずに待っている間は数えない
                         store.add_play(dt_s)
                 else:
@@ -993,8 +1137,10 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 if cmd.target is not None:
                     pantilt.move(*p.cal.pixel_to_angles(*cmd.target))
                     last_aim = now
-                laser.limited = not always
+                laser.limited = not always and not cfg.play.idle_lure  # 光り続ける設定では、連続点灯の上限を使わない
                 laser.set(cmd.laser_on)
+                if cmd.laser_on and cmd.target is not None:
+                    shared.dots.append((now, cmd.target))
             if m_mode is None and cmd.target is None and now - last_aim > cfg.servo.release_after_s:
                 pantilt.release()
             with shared.lock:
