@@ -35,7 +35,7 @@ from .geometry import (
     Point, Rect, centroid, clamp_to_polygon, dist, expand_rect, move_towards, point_in_polygon, point_in_rect,
     push_out_of_rect, unit,
 )
-from .roam import Roamer
+from .roam import Roamer, Swayer
 from .tracker import CatState
 
 log = logging.getLogger(__name__)
@@ -111,7 +111,8 @@ class PlayBehavior:
         self._cat_still_s = 0.0  # 猫が止まっている秒数
         self._on_cat_since: float | None = None  # 光が猫の体の上に乗った時刻
         self._aim_until = -math.inf  # 止めた後、点ける前に狙いを合わせ終わる時刻
-        self.roamer = Roamer(image_size, self.rng)  # 猫がいない間に、光って誘う動き
+        self._lures: dict[str, Roamer] = {"sway": Swayer(image_size, self.rng), "roam": Roamer(image_size, self.rng)}
+        self.roamer = self._lures[cfg.idle_lure_style]  # 猫がいない間に、光って誘う動き
         self._lured_at = -math.inf  # 最後に、誘うために点いていた時刻
         self._break_s = 0.0  # 今の遊びが終わった後の休憩の長さ
         self.no_go: list[Rect] = []
@@ -252,6 +253,11 @@ class PlayBehavior:
     def _lure_idle(self, now: float, cat: CatState | None) -> Command:
         """猫がいない間、点けたまま範囲の中を動いて誘う。猫らしい物が見えたら、確認できるまでその場で止まって待つ。"""
         self._aimed_at = None
+        style = self._lures[self.cfg.idle_lure_style]
+        if style is not self.roamer:  # 誘い方を変えた: 今の所から続ける
+            self.roamer = style
+            if now - self._lured_at < 0.2:
+                style.take_over(now, self.dot)
         hold = cat is not None and cat.hits >= 2 and cat.age < _LURE_HOLD_AGE_S
         cmd = self.roamer.step(now, self.area, self.no_go, hold)
         if cmd.target is None:

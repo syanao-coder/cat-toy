@@ -113,6 +113,7 @@ class PlayConfig:
     interval_off_s: float = 1200.0
     person_safety: bool = True  # 人を検出している間はレーザー消灯（操作画面で切り替えられる）
     idle_lure: bool = False  # 猫がいない間も、消さずに動き続けて誘う（カメラに写らない所にいる猫を呼ぶ）。操作画面で切り替えられる
+    idle_lure_style: str = "sway"  # 誘うときの動き。"sway"（1 か所でゆらゆら。1〜2 分ごとに場所を変える）| "roam"（広く動き回る）
     # 光りっぱなし: 猫や人の判定を使わず、点けたまま動かし続ける（遊ぶ範囲・禁止エリア・動作時間帯だけ守る）。操作画面で切り替えられる
     always_on: bool = False
 
@@ -201,6 +202,7 @@ def load_config(path: str | Path | None) -> Config:
         kwargs[key] = _fill(_SECTIONS[key], value, key)
     cfg = Config(**kwargs, base_dir=path.resolve().parent)
     schedule.parse(cfg.play.active_hours)  # 書式チェック
+    lure_style(cfg.play.idle_lure_style)
     cfg.play.play_area = normalize_area(cfg.play.play_area)
     cfg.play.no_go_zones = normalize_zones(cfg.play.no_go_zones)
     return cfg
@@ -305,7 +307,7 @@ def normalize_area(raw: Any) -> list[list[float]]:
 UI_EDITABLE = {
     "servo": ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home"),
     "play": (
-        "always_on", "idle_lure", "person_safety", "play_area", "no_go_zones",
+        "always_on", "idle_lure", "idle_lure_style", "person_safety", "play_area", "no_go_zones",
         "active_hours", "interval", "interval_on_s", "interval_off_s", "session_max_s", "cooldown_s",
     ),
 }
@@ -328,10 +330,17 @@ def _yes_no(raw: Any) -> bool:
     return raw
 
 
+def lure_style(raw: Any) -> str:
+    if raw not in ("sway", "roam"):
+        raise ValueError("誘うときの動きは sway（ゆらゆら）か roam（広く動き回る）で指定してください")
+    return raw
+
+
 # 保存・読み込みのときに値を確かめる関数（ないものは今の値と同じ型に変えるだけ）
 _UI_CHECK = {
     ("play", "always_on"): _yes_no,
     ("play", "idle_lure"): _yes_no,
+    ("play", "idle_lure_style"): lure_style,
     ("play", "person_safety"): _yes_no,
     ("play", "play_area"): normalize_area,
     ("play", "no_go_zones"): normalize_zones,
@@ -400,6 +409,7 @@ def load_full_config(path: str | Path, environ: Mapping[str, str] | None = None)
         log.info("環境変数で設定しました: %s", ", ".join(applied))
     apply_ui_settings(cfg)
     schedule.parse(cfg.play.active_hours)
+    lure_style(cfg.play.idle_lure_style)
     cfg.play.play_area = normalize_area(cfg.play.play_area)
     cfg.play.no_go_zones = normalize_zones(cfg.play.no_go_zones)
     return cfg
