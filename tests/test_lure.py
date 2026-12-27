@@ -4,6 +4,7 @@ import json
 import random
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -29,7 +30,7 @@ def cat_at(c, visible_for=10.0, hits=99, age=0.0):
 
 
 def make(seed=0, **kw):
-    kw = {"idle_lure": True, "start_delay_s": 0.5, "session_max_s": 1e9, **kw}
+    kw = {"idle_lure": True, "idle_lure_style": "roam", "start_delay_s": 0.5, "session_max_s": 1e9, **kw}
     return PlayBehavior(PlayConfig(**kw), AREA, (W, H), rng=random.Random(seed), no_go=[(200.0, 150.0, 300.0, 250.0)])
 
 
@@ -58,8 +59,43 @@ def test_off_by_default():
     assert not any(c.laser_on or c.target for _, c in drive(make(idle_lure=False), 0.0, 20))
 
 
-@pytest.mark.parametrize("seed", range(8))
-def test_cat_comes_and_goes_without_going_dark(seed):
+@pytest.mark.parametrize("seed", range(4))
+def test_sways_in_one_place(seed):
+    """ゆらゆら: 消えずに 1 か所で揺れ続け、1〜2 分ごとに、点けたまま場所を変える。"""
+    log = [c for t, c in drive(make(seed, idle_lure_style="sway"), 0.0, 600) if t >= 0.75]
+    dots = [c.target for c in log]
+    assert all(c.laser_on for c in log)
+    assert all(point_in_polygon(p, AREA) and not point_in_rect(p, (200, 150, 300, 250)) for p in dots)
+    assert max(dist(a, b) for a, b in zip(dots, dots[1:])) / DT < 0.3 * W  # 飛ばず、速すぎない
+    assert all(max(dist(dots[i], q) for q in dots[i : i + 100]) > 4 for i in range(0, len(dots) - 100, 20))  # 2 秒と止まらない
+    size = [max(p[0] for p in w) - min(p[0] for p in w) for w in (dots[i : i + 500] for i in range(0, len(dots) - 500, 500))]
+    assert 30 < np.median(size) < 80  # 10 秒の間に動く幅
+    spots = np.array([np.mean(dots[i : i + 500], axis=0) for i in range(0, len(dots) - 500, 500)])
+    moves = int((np.linalg.norm(np.diff(spots[::2], axis=0), axis=1) > 60).sum())
+    assert 3 <= moves <= 20  # 10 分の間に、場所は何度か変わる
+
+
+def test_sway_shrinks_in_a_narrow_area():
+    area = [(100.0, 200.0), (500.0, 200.0), (500.0, 216.0), (100.0, 216.0)]
+    b = PlayBehavior(PlayConfig(idle_lure=True), area, (W, H), rng=random.Random(0))
+    log = [c for t, c in drive(b, 0.0, 200) if t >= 0.75]
+    assert all(c.laser_on and point_in_polygon(c.target, area) for c in log)
+
+
+def test_style_can_change_while_lit():
+    b = make(5)
+    log = drive(b, 0.0, 10)
+    for k, style in enumerate(("sway", "roam", "sway")):
+        b.cfg.idle_lure_style = style
+        log += drive(b, 10.0 + 10 * k, 10)
+    lit = [c for t, c in log if t >= 0.75]
+    assert all(c.laser_on for c in lit)
+    assert max(dist(a.target, c.target) for a, c in zip(lit, lit[1:])) < 0.76 * W * DT
+
+
+@pytest.mark.parametrize("style", ["sway", "roam"])
+@pytest.mark.parametrize("seed", range(6))
+def test_cat_comes_and_goes_without_going_dark(seed, style):
     """猫が来たら消さずに遊びに入り、いなくなったら消さずに誘いへ戻る。光は飛ばない。"""
     c = (420.0, 330.0)
 
@@ -69,7 +105,7 @@ def test_cat_comes_and_goes_without_going_dark(seed):
             return cat_at(c, visible_for=seen, hits=int(seen / 0.1) + 1)
         return None
 
-    log = drive(make(seed), 0.0, 110, cat)
+    log = drive(make(seed, idle_lure_style=style), 0.0, 110, cat)
     dark = [t for t, cmd in log if t > 0.75 and not cmd.laser_on]
     assert not dark, f"{len(dark) * DT:.2f} 秒消えた（{dark[0]:.2f} 秒から）"
     assert {cmd.mode for t, cmd in log if 21 < t < 50} == {Mode.PLAY}
@@ -185,7 +221,7 @@ def test_switch_from_web(sim, monkeypatch):  # noqa: F811
         except OSError:
             time.sleep(0.1)
     assert st["idle_lure"] is False and st["label"] == "猫を待っています" and not st["laser"]
-    assert call("/api/idle-lure", {"on": True}) == {"ok": True, "idle_lure": True}
+    assert call("/api/idle-lure", {"on": True}) == {"ok": True, "idle_lure": True, "idle_lure_style": "sway"}
     time.sleep(1.5)
     start = len(lit)
     time.sleep(1.0)
@@ -194,6 +230,12 @@ def test_switch_from_web(sim, monkeypatch):  # noqa: F811
     assert len(lit) - start > 30 and all(lit[start:])
     assert lasers[0].limited is False  # 15 分の連続点灯の上限で消えない
     assert load_full_config(cfg.base_dir / "config.toml", environ={}).play.idle_lure is True
+    assert call("/api/idle-lure", {"style": "roam"}) == {"ok": True, "idle_lure": True, "idle_lure_style": "roam"}
+    assert call("/api/status")["idle_lure_style"] == "roam"
+    for bad in ({}, {"style": "fast"}, {"style": ["sway"]}, {"on": 1}):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            call("/api/idle-lure", bad)
+        assert e.value.code == 400
     call("/api/idle-lure", {"on": False})
     time.sleep(0.3)
     st = call("/api/status")

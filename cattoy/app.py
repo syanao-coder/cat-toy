@@ -565,6 +565,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "enabled": store.enabled,
                 "always_on": cfg.play.always_on,
                 "idle_lure": cfg.play.idle_lure,
+                "idle_lure_style": cfg.play.idle_lure_style,
                 "person_safety": cfg.play.person_safety,
                 "label": label,
                 "mode": mode.value,
@@ -799,10 +800,14 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             return {"ok": True, "always_on": cfg.play.always_on}
 
         def set_idle_lure(body: bytes) -> dict:
-            """「猫に合わせる」で、猫がいない間も光って誘うか。"""
-            save_ui_settings(cfg, "play", {"idle_lure": _json_body(body).get("on")})
-            log.info("猫がいない間は%sようにしました", "光って誘う" if cfg.play.idle_lure else "消して待つ")
-            return {"ok": True, "idle_lure": cfg.play.idle_lure}
+            """「猫に合わせる」で、猫がいない間も光って誘うか（on）と、そのときの動き（style）。送られた項目だけを変える。"""
+            data = _json_body(body)
+            values = {key: data[k] for k, key in (("on", "idle_lure"), ("style", "idle_lure_style")) if k in data}
+            if not values:
+                raise ValueError("変える項目がありません")
+            save_ui_settings(cfg, "play", values)
+            log.info("猫がいない間は%sようにしました（動き: %s）", "光って誘う" if cfg.play.idle_lure else "消して待つ", cfg.play.idle_lure_style)
+            return {"ok": True, "idle_lure": cfg.play.idle_lure, "idle_lure_style": cfg.play.idle_lure_style}
 
         def set_timer(body: bytes) -> dict:
             """止める・始めるタイマー。{"kind": "stop", "in_min": 30}・{"kind": "start", "at": "18:00"}・{"kind": "stop", "cancel": true}。"""

@@ -141,6 +141,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
   <div id="modeHint" class="hint" style="margin:0"></div>
   <div style="display:grid;gap:8px;font-size:15px">
     <label id="lureRow"><input type="checkbox" id="idleLure"> 猫がいない間も、光って誘う</label>
+    <label id="styleRow" class="field" style="margin-left:24px" hidden>動き <select id="lureStyle"><option value="sway">1 か所でゆらゆら</option><option value="roam">広く動き回る</option></select></label>
     <label id="personRow"><input type="checkbox" id="personOff"> 人が写っている間は消す</label>
   </div>
 </section>
@@ -317,6 +318,8 @@ function render() {
       (st.person_safety ? '人が写っている間は、消して待ちます。' : '人がいても消えません。人の顔が入る所は、遊ぶ範囲から外してください。');
   $('personRow').hidden = $('lureRow').hidden = !!st.always_on;
   $('personOff').checked = !!st.person_safety; $('idleLure').checked = !!st.idle_lure;
+  $('styleRow').hidden = !!st.always_on || !st.idle_lure;
+  if (document.activeElement !== $('lureStyle')) $('lureStyle').value = st.idle_lure_style;
   renderTimers();
 
   const off = $('offline');
@@ -409,6 +412,12 @@ $('modeAlways').onclick = () => setAlways(true);
 
 $('idleLure').onchange = async e => {
   try { await post('/api/idle-lure', { on: e.target.checked }); } catch (err) { alert('切り替えられません: ' + err.message); }
+  refresh();
+};
+
+$('lureStyle').onchange = async e => {
+  e.target.blur();
+  try { await post('/api/idle-lure', { style: e.target.value }); } catch (err) { alert('切り替えられません: ' + err.message); }
   refresh();
 };
 
