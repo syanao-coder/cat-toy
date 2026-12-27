@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from cattoy.config import is_active_time, load_config
+from cattoy.config import load_config
 from cattoy.geometry import clamp_to_polygon, convex_hull, point_in_polygon
+from cattoy.schedule import Interval, is_active, next_change, normalize
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -35,7 +36,54 @@ def test_unknown_key_is_rejected(tmp_path):
     ],
 )
 def test_active_hours(spec, time, expected):
-    assert is_active_time(spec, dt.time.fromisoformat(time)) is expected
+    assert is_active(spec, dt.datetime.fromisoformat(f"2026-12-27 {time}")) is expected
+
+
+SUN, MON, FRI, SAT = (f"2026-12-{d}" for d in (27, 28, 25, 26))
+
+
+@pytest.mark.parametrize(
+    "spec,now,active,change",
+    [
+        ("07:00-09:00, 18:00-22:00", f"{SUN} 08:00", True, f"{SUN} 09:00"),  # 1 日に 2 回
+        ("07:00-09:00, 18:00-22:00", f"{SUN} 10:00", False, f"{SUN} 18:00"),
+        ("07:00-09:00, 18:00-22:00", f"{SUN} 22:00", False, f"{MON} 07:00"),
+        ("月火水木金 18:00-22:00", f"{FRI} 23:00", False, f"{MON} 18:00"),  # 土日は動かない
+        ("金 22:00-02:00", f"{SAT} 01:00", True, f"{SAT} 02:00"),  # 金曜の夜から土曜の 2 時まで
+        ("金 22:00-02:00", f"{FRI} 01:00", False, f"{FRI} 22:00"),
+        ("土日 00:00-00:00", f"{SAT} 13:00", True, f"{MON} 00:00"),  # 続く 2 日は、切れ目なく動く
+        ("09:00-12:00, 11:00-15:00", f"{SUN} 10:00", True, f"{SUN} 15:00"),  # 重なり
+        ("", f"{SUN} 10:00", True, None),
+        ("00:00-00:00", f"{SUN} 10:00", True, None),
+    ],
+)
+def test_schedule(spec, now, active, change):
+    now = dt.datetime.fromisoformat(now)
+    assert is_active(spec, now) is active
+    assert next_change(spec, now) == (dt.datetime.fromisoformat(change) if change else None)
+
+
+def test_schedule_is_checked():
+    assert normalize("日土 9:00".replace("9:00", "09:00 - 10:00") + "、22:00-01:00") == "土日 09:00-10:00, 22:00-01:00"
+    assert normalize("月火水木金土日 07:00-23:00") == "07:00-23:00"
+    assert normalize("  ") == ""
+    for bad in ("7:00-9:00", "祝 07:00-09:00", "07:00-09:00,", "25:00-26:00", "10:00-10:00", ", ".join(["07:00-08:00"] * 15)):
+        with pytest.raises(ValueError):
+            normalize(bad)
+
+
+def test_interval_repeats_from_moving():
+    iv = Interval()
+    assert iv.phase(0) is None
+    iv.update(100, True, 600, 300)
+    assert iv.phase(100) == (True, 600) and iv.phase(699) == (True, 1)
+    assert iv.phase(700) == (False, 300) and iv.phase(999) == (False, 1) and iv.phase(1000) == (True, 600)
+    iv.update(750, True, 600, 300)  # 休みの間も、数え直さない
+    assert iv.phase(750) == (False, 250)
+    iv.update(760, True, 120, 300)  # 長さを変えたら、動かすほうから
+    assert iv.phase(760) == (True, 120)
+    iv.update(770, False, 120, 300)
+    assert iv.phase(770) is None
 
 
 def test_polygon_helpers():
@@ -145,6 +193,15 @@ def test_play_time_settings_from_web(tmp_path):
     for bad in (0, 59, 3601, float("nan"), "長め"):
         with pytest.raises(ValueError):
             save_ui_settings(cfg, "play", {"session_max_s": bad})
+
+    save_ui_settings(cfg, "play", {"cooldown_s": 0, "interval": True, "interval_on_s": 300, "idle_lure": True, "active_hours": "土日 10:00-20:00"})
+    again = load_full_config(path, environ=env).play
+    assert (again.cooldown_s, again.interval, again.interval_on_s, again.idle_lure) == (0.0, True, 300.0, True)  # 休憩は「なし」にできる
+    assert again.active_hours == "土日 10:00-20:00"
+    for bad in ({"interval": 1}, {"idle_lure": "on"}, {"interval_on_s": 0}, {"interval_off_s": 50000}):
+        with pytest.raises(ValueError):
+            save_ui_settings(cfg, "play", bad)
+    save_ui_settings(cfg, "play", {"active_hours": ""})
 
     # 1 つでも不正なら、ほかの項目も変えない
     with pytest.raises(ValueError, match="休憩"):

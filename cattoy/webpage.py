@@ -110,6 +110,14 @@ button.plain { width: 100%; padding: 12px; border-radius: 12px; border: 1px soli
                padding: 7px 8px; }
 .field input[type=number] { width: 72px; text-align: right; }
 .field input:disabled { opacity: .4; }
+.win { border-bottom: 1px solid var(--line); padding: 10px 0; }
+.win .days { grid-template-columns: repeat(7, 1fr); margin: 0 0 8px; }
+.chip { border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--sub); font-size: 14px; padding: 8px 0; cursor: pointer; }
+.chip.on { background: var(--on); border-color: var(--on); color: #fff; font-weight: 700; }
+.small { border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text); font-size: 14px; padding: 7px 12px; cursor: pointer;
+         white-space: nowrap; flex: none; }
+.field select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px; }
+.timer { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; font-size: 15px; }
 .hint { font-size: 13px; color: var(--sub); margin: 8px 0 0; }
 pre { background: var(--bg); padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all;
       font-size: 12px; }
@@ -131,7 +139,28 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
     <button class="plain" id="modeAlways">光りっぱなし</button>
   </div>
   <div id="modeHint" class="hint" style="margin:0"></div>
-  <label id="personRow" style="font-size:15px"><input type="checkbox" id="personOff"> 人が写っている間は消す</label>
+  <div style="display:grid;gap:8px;font-size:15px">
+    <label id="lureRow"><input type="checkbox" id="idleLure"> 猫がいない間も、光って誘う</label>
+    <label id="personRow"><input type="checkbox" id="personOff"> 人が写っている間は消す</label>
+  </div>
+</section>
+
+<section class="card">
+  <div style="color:var(--sub);font-size:14px">タイマー</div>
+  <div id="timers"></div>
+  <div class="row field" style="border:none"><span>いつ</span><span>
+    <select id="tmWhen">
+      <option value="15">15 分後</option><option value="30" selected>30 分後</option><option value="60">1 時間後</option>
+      <option value="120">2 時間後</option><option value="180">3 時間後</option>
+      <option value="min">分で決める</option><option value="at">時刻で決める</option>
+    </select>
+    <span id="tmMinBox" hidden><input type="number" id="tmMin" min="1" max="1440" step="1" value="45" inputmode="numeric"> 分後</span>
+    <input type="time" id="tmAt" value="21:00" hidden></span></div>
+  <div class="tools" style="margin-top:0">
+    <button class="plain" id="tmStop">タイマーで止める</button>
+    <button class="plain" id="tmStart">タイマーで始める</button>
+  </div>
+  <p class="hint" id="tmHint"></p>
 </section>
 
 <section class="card">
@@ -143,11 +172,15 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
 
 <section class="card">
   <details id="playBox">
-    <summary style="margin-top:0">遊ぶ時間の設定</summary>
-    <label style="display:block;margin:12px 0;font-size:15px"><input type="checkbox" id="allDay"> 一日中</label>
-    <div class="row field"><span>時間帯</span><span><input type="time" id="hFrom"> 〜 <input type="time" id="hTo"></span></div>
-    <div class="row field"><span>1 回の長さ</span><span><input type="number" id="sessMin" min="1" max="60" step="1" inputmode="numeric"> 分まで</span></div>
-    <div class="row field"><span>遊んだ後の休憩</span><span><input type="number" id="coolMin" min="1" max="720" step="1" inputmode="numeric"> 分</span></div>
+    <summary style="margin-top:0">スケジュール・間欠運転・休憩</summary>
+    <label style="display:block;margin:12px 0 4px;font-size:15px"><input type="checkbox" id="allDay"> いつでも動かす（時間帯を決めない）</label>
+    <div id="wins"></div>
+    <button class="plain" id="winAdd" style="margin-top:8px">＋ 時間帯を追加</button>
+    <label style="display:block;margin:18px 0 4px;font-size:15px"><input type="checkbox" id="intv"> 間欠運転（動かす・休むをくり返す）</label>
+    <div class="row field"><span>動かす</span><span><input type="number" id="onMin" min="1" max="720" step="1" inputmode="numeric"> 分</span></div>
+    <div class="row field" style="margin-bottom:14px"><span>休む</span><span><input type="number" id="offMin" min="1" max="720" step="1" inputmode="numeric"> 分</span></div>
+    <div class="row field"><span>猫と遊ぶ 1 回の長さ</span><span><input type="number" id="sessMin" min="1" max="60" step="1" inputmode="numeric"> 分まで</span></div>
+    <div class="row field"><span>遊んだ後の休憩（0 = なし）</span><span><input type="number" id="coolMin" min="0" max="720" step="1" inputmode="numeric"> 分</span></div>
     <p class="hint" id="playHint"></p>
     <button class="plain" id="playSave" style="margin-top:8px">保存する</button>
     <div id="playMsg" class="hint"></div>
@@ -271,16 +304,20 @@ function render() {
   t.classList.toggle('on', st.enabled);
   $('label').textContent = st.label;
   const sub = [];
-  if (st.enabled && st.mode === 'play') sub.push('今回 ' + fmtMin(st.session_played_s) + ' / ' + fmtMin(st.session_max_s));
-  if (st.active_hours) sub.push('動作時間 ' + st.active_hours);
+  if (st.enabled && st.mode === 'play') sub.push('今回 ' + fmtMin(st.session_played_s) + (st.takes_breaks ? ' / ' + fmtMin(st.session_max_s) : ''));
+  if (st.interval.moving) sub.push('間欠運転（あと ' + fmtMin(st.interval.left_s) + 'で休み）');
+  const n = st.schedule.length;
+  if (n) sub.push(n > 1 ? 'スケジュール ' + n + ' 件' : '動作時間 ' + st.active_hours);
   if (st.enabled && st.person && st.person_safety && !st.always_on) sub.push('人が写っているので、消して待っています');
   $('sub').textContent = sub.join('　');
   $('modeCat').classList.toggle('on', !st.always_on); $('modeAlways').classList.toggle('on', !!st.always_on);
   $('modeHint').textContent = st.always_on
     ? '人や猫がいても消えません。遊ぶ範囲の中を、禁止エリアをよけて動き続けます。人の顔が入る所は、遊ぶ範囲から外してください。'
-    : st.person_safety ? '猫が来たら遊びます。人が写っている間は、消して待ちます。'
-    : '猫が来たら遊びます。人がいても消えません。人の顔が入る所は、遊ぶ範囲から外してください。';
-  $('personRow').hidden = !!st.always_on; $('personOff').checked = !!st.person_safety;
+    : (st.idle_lure ? '猫がいない間も光って動き、猫が来たらそのまま遊びます。' : '猫が来たら遊びます。') +
+      (st.person_safety ? '人が写っている間は、消して待ちます。' : '人がいても消えません。人の顔が入る所は、遊ぶ範囲から外してください。');
+  $('personRow').hidden = $('lureRow').hidden = !!st.always_on;
+  $('personOff').checked = !!st.person_safety; $('idleLure').checked = !!st.idle_lure;
+  renderTimers();
 
   const off = $('offline');
   if (st.esp32 && !st.esp32.online) { off.textContent = 'ESP32 とつながっていません（電源と LAN・Wi-Fi を確認してください。IP アドレスが変わったときは、下の「メンテナンス」の「ESP32 を探す」）'; off.style.display = 'block'; }
@@ -369,6 +406,42 @@ async function setAlways(on) {
 }
 $('modeCat').onclick = () => setAlways(false);
 $('modeAlways').onclick = () => setAlways(true);
+
+$('idleLure').onchange = async e => {
+  try { await post('/api/idle-lure', { on: e.target.checked }); } catch (err) { alert('切り替えられません: ' + err.message); }
+  refresh();
+};
+
+// ---------------------------------------------------------------- タイマー（ON なら「止める → 始める」、OFF なら「始める → 止める」の順）
+function renderTimers() {
+  const t = st.timer, first = st.enabled ? 'stop' : 'start', order = st.enabled ? ['stop', 'start'] : ['start', 'stop'];
+  const html = order.filter(k => t[k]).map(k => '<div class="timer"><span><b>' + t[k].at + '</b> に' + (k === 'stop' ? '止まります' : '始めます') +
+    '（あと ' + fmtLeft(t[k].left_s) + '）' + (t[k].lit_from ? '<br><span class="hint">スケジュールの外なので、光るのは ' + t[k].lit_from + ' からです</span>' : '') +
+    '</span><button class="small" data-cancel="' + k + '">取り消す</button></div>').join('');
+  if ($('timers').dataset.html !== html) { $('timers').innerHTML = html; $('timers').dataset.html = html; }  // 押している最中に作り直さない
+  $('tmStop').disabled = first !== 'stop' && !t.start;
+  $('tmStart').disabled = first !== 'start' && !t.stop;
+  if (!$('tmHint').dataset.error) $('tmHint').textContent = t[first] ? 'ON/OFF のボタンを押すと、そちらを優先します。' : st.enabled
+    ? '「止める」を入れると、その後にまた「始める」時刻も決められます。' : '「始める」を入れると、その後に「止める」時刻も決められます。';
+}
+function fmtLeft(s) {
+  const m = Math.ceil(s / 60), h = Math.floor(m / 60);
+  return h ? h + ' 時間' + (m % 60 ? ' ' + m % 60 + ' 分' : '') : m + ' 分';
+}
+function tmShow() { $('tmMinBox').hidden = $('tmWhen').value !== 'min'; $('tmAt').hidden = $('tmWhen').value !== 'at'; }
+$('tmWhen').onchange = tmShow;
+async function setTimer(body) {
+  try { const r = await post('/api/timer', body); st.timer = r.timer; delete $('tmHint').dataset.error; }
+  catch (e) { $('tmHint').textContent = e.message; $('tmHint').dataset.error = 1; setTimeout(() => { delete $('tmHint').dataset.error; }, 6000); }
+  render(); refresh();
+}
+function addTimer(kind) {
+  const w = $('tmWhen').value;
+  setTimer(w === 'at' ? { kind, at: $('tmAt').value } : { kind, in_min: parseFloat(w === 'min' ? $('tmMin').value : w) });
+}
+$('tmStop').onclick = () => addTimer('stop');
+$('tmStart').onclick = () => addTimer('start');
+$('timers').onclick = e => { const k = e.target.dataset.cancel; if (k) setTimer({ kind: k, cancel: true }); };
 
 $('personOff').onchange = async e => {
   const on = e.target.checked;
@@ -675,31 +748,63 @@ $('liveImg').onclick = e => {
 };
 $('clearPts').onclick = () => { pts = []; $('pts').textContent = '（まだ記録していません）'; };
 
-// ---------------------------------------------------------------- 遊ぶ時間の設定（開いたときに今の値を入れ、書き換えている間は上書きしない）
+// ---------------------------------------------------------------- スケジュール・間欠運転・休憩（開いたときに今の値を入れ、書き換えている間は上書きしない）
+const DAYS = '月火水木金土日', WIN_MAX = 14;
+let wins = [];  // { days: [0〜6（0 = 月）], from: '07:00', to: '23:00' }
+function mins(s) { return Math.round(s / 60 * 10) / 10; }
 function fillPlay() {
   if (!st) return;
-  const [a, b] = (st.active_hours || '').split('-');
-  $('allDay').checked = !st.active_hours;
-  $('hFrom').value = (a || '07:00').trim(); $('hTo').value = (b || '23:00').trim();
-  $('sessMin').value = Math.round(st.session_max_s / 60 * 10) / 10;
-  $('coolMin').value = Math.round((st.cooldown_s ?? 1800) / 60 * 10) / 10;
-  playHint();
+  wins = st.schedule.map(w => ({ days: w.days.slice(), from: w.from, to: w.to }));
+  $('allDay').checked = !wins.length;
+  $('intv').checked = st.interval.on;
+  $('onMin').value = mins(st.interval.on_s); $('offMin').value = mins(st.interval.off_s);
+  $('sessMin').value = mins(st.session_max_s); $('coolMin').value = mins(st.cooldown_s ?? 1800);
+  drawWins(); playHint();
+}
+function drawWins() {
+  const all = $('allDay').checked;
+  $('wins').hidden = $('winAdd').hidden = all;
+  $('wins').innerHTML = wins.map((w, i) => '<div class="win" data-i="' + i + '"><div class="days">' +
+    [...DAYS].map((d, k) => '<button class="chip' + (w.days.includes(k) ? ' on' : '') + '" data-day="' + k + '">' + d + '</button>').join('') +
+    '</div><div class="row field" style="border:none;padding:0"><span><input type="time" data-k="from" value="' + w.from + '"> 〜 <input type="time" data-k="to" value="' + w.to +
+    '"></span><button class="small" data-del="1">消す</button></div></div>').join('');
 }
 function playHint() {
-  const all = $('allDay').checked, a = $('hFrom').value, b = $('hTo').value;
-  $('hFrom').disabled = $('hTo').disabled = all;
-  $('playHint').textContent = !all && a && b && a > b ? '夜をまたいで、翌日の ' + b + ' まで動きます。' : '';
+  const all = $('allDay').checked, iv = $('intv').checked, out = [];
+  $('onMin').disabled = $('offMin').disabled = !iv;
+  $('sessMin').disabled = $('coolMin').disabled = iv;
+  if (!all && wins.some(w => w.from && w.to && w.from > w.to && w.to !== '00:00')) out.push('終わりのほうが早い時間帯は、夜をまたいで翌日まで動きます（曜日は、始まる日の曜日です）。');
+  if (!all && wins.some(w => w.from === '00:00' && w.to === '00:00')) out.push('00:00 〜 00:00 は、その日の一日中です。');
+  if (iv) out.push('間欠運転の間は、1 回の長さと遊んだ後の休憩は使いません。');
+  $('playHint').textContent = out.join(' ');
 }
 $('playBox').addEventListener('toggle', () => { if ($('playBox').open) { fillPlay(); $('playMsg').textContent = ''; } });
-['allDay', 'hFrom', 'hTo'].forEach(id => $(id).addEventListener('input', playHint));
+$('allDay').onchange = () => { if (!$('allDay').checked && !wins.length) wins = [{ days: [0, 1, 2, 3, 4, 5, 6], from: '07:00', to: '23:00' }]; drawWins(); playHint(); };
+$('intv').onchange = playHint;
+$('winAdd').onclick = () => {
+  if (wins.length >= WIN_MAX) { $('playMsg').textContent = '時間帯は ' + WIN_MAX + ' 個までです'; return; }
+  wins.push({ days: [0, 1, 2, 3, 4, 5, 6], from: '18:00', to: '20:00' }); drawWins(); playHint();
+};
+$('wins').addEventListener('input', e => { const w = wins[e.target.closest('.win').dataset.i], k = e.target.dataset.k; if (k) { w[k] = e.target.value; playHint(); } });
+$('wins').addEventListener('click', e => {
+  const box = e.target.closest('.win'), d = e.target.dataset.day;
+  if (!box) return;
+  const w = wins[box.dataset.i];
+  if (e.target.dataset.del) wins.splice(box.dataset.i, 1);
+  else if (d !== undefined) w.days = w.days.includes(+d) ? w.days.filter(x => x !== +d) : [...w.days, +d].sort();
+  else return;
+  drawWins(); playHint();
+});
 $('playSave').onclick = async () => {
-  const all = $('allDay').checked, a = $('hFrom').value, b = $('hTo').value;
-  const sess = parseFloat($('sessMin').value), cool = parseFloat($('coolMin').value);
-  if ((!all && (!a || !b)) || !(sess > 0) || !(cool > 0)) { $('playMsg').textContent = '空の欄があります'; return; }
+  const all = $('allDay').checked, v = id => parseFloat($(id).value) * 60;
+  const n = { interval_on_s: v('onMin'), interval_off_s: v('offMin'), session_max_s: v('sessMin'), cooldown_s: v('coolMin') };
+  if ((!all && wins.some(w => !w.from || !w.to)) || Object.values(n).some(isNaN)) { $('playMsg').textContent = '空の欄があります'; return; }
+  if (!all && !wins.length) { $('playMsg').textContent = '時間帯がありません。追加するか、「いつでも動かす」を選んでください'; return; }
+  if (!all && wins.some(w => !w.days.length)) { $('playMsg').textContent = '曜日を選んでいない時間帯があります'; return; }
+  const hours = all ? '' : wins.map(w => (w.days.length === 7 ? '' : w.days.map(d => DAYS[d]).join('') + ' ') + w.from + '-' + w.to).join(', ');
   try {
-    const r = await post('/api/play-settings', { active_hours: all ? '' : a + '-' + b, session_max_s: sess * 60, cooldown_s: cool * 60 });
-    if (st) Object.assign(st, { active_hours: r.active_hours, session_max_s: r.session_max_s, cooldown_s: r.cooldown_s });
-    fillPlay(); refresh();
+    await post('/api/play-settings', { active_hours: hours, interval: $('intv').checked, ...n });
+    await refresh(); fillPlay();
     $('playMsg').textContent = '保存しました。すぐに反映されます';
   } catch (e) { $('playMsg').textContent = '保存できません: ' + e.message; }
 };

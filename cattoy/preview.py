@@ -20,7 +20,7 @@ from typing import Callable
 import numpy as np
 
 from . import webpage
-from .behavior import Command
+from .command import Command
 from .geometry import Point
 from .tracker import CatState, Detection
 
