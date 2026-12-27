@@ -113,7 +113,7 @@ class PlayConfig:
     interval_off_s: float = 1200.0
     person_safety: bool = True  # 人を検出している間はレーザー消灯（操作画面で切り替えられる）
     idle_lure: bool = False  # 猫がいない間も、消さずに動き続けて誘う（カメラに写らない所にいる猫を呼ぶ）。操作画面で切り替えられる
-    idle_lure_style: str = "sway"  # 誘うときの動き。"sway"（1 か所でゆらゆら。1〜2 分ごとに場所を変える）| "roam"（広く動き回る）
+    idle_lure_style: str = "sway"  # 誘うときの動き。"sway"（1 か所でゆらゆら。場所は変えない）| "roam"（広く動き回る）
     # 光りっぱなし: 猫や人の判定を使わず、点けたまま動かし続ける（遊ぶ範囲・禁止エリア・動作時間帯だけ守る）。操作画面で切り替えられる
     always_on: bool = False
 
