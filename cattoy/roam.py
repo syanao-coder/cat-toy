@@ -1,6 +1,6 @@
 """点けたまま動かし続ける動き。光りっぱなしのモード（猫や人の判定を使わない）と、猫がいない間に光って誘うときに使う。
 
-Roamer は範囲の中を広く動き回る。Swayer は 1 か所に留まってゆらゆら揺れ、ときどき場所を変える。
+Roamer は範囲の中を広く動き回る。Swayer は 1 か所に留まってゆらゆら揺れる。
 守るのは「遊ぶ範囲の中」と「禁止エリアの外」だけ。点けたまま動くので、行き先だけでなく、そこまでの道すじも
 範囲の外や禁止エリアを通らない所を選ぶ。
 """
@@ -16,8 +16,8 @@ from .geometry import Point, Rect, dist, move_towards, point_in_polygon, point_i
 
 SWAY = 0.045  # ゆらゆら揺れる幅（中心からの片側。画像の幅に対する割合）
 SWAY_HZ = (0.36, 0.23)  # 横と縦の揺れの速さ。ずらしておくと、同じ所をなぞらない
-SWAY_STAY_S = (60.0, 120.0)  # 1 か所に留まる時間
-SWAY_TRAVEL = 0.20  # 場所を変えるときの速さ（1 秒に画像の幅のどれだけ動くか）
+SWAY_TRAVEL = 0.20  # 狭くて揺れられない所から、広い所へずれるときの速さ（1 秒に画像の幅のどれだけ動くか）
+SWAY_SHIFTS = (0.01, 0.03, 0.06, 0.10, 0.15, 0.22, 0.32, 0.45)  # ずれる先を探す距離（画像の幅に対する割合）。近いほうから探す
 START_DARK_S = 0.7  # 動かし始めと、範囲が変わって離れた所へ移るときに、サーボが着くまで消しておく時間
 STEP_PX = 3.0  # 道すじを確かめる間隔
 SHORTEST = 0.08  # 1 回に動く距離の目安の下限（画像の幅に対する割合）。小刻みに震えて見えないように
@@ -126,7 +126,10 @@ class Roamer:
 
 
 class Swayer(Roamer):
-    """1 か所に留まってゆらゆら揺れる。猫がいない間に誘うときの動き（広く動き回るより静かで、目に留まりやすい）。"""
+    """1 か所に留まってゆらゆら揺れる。猫がいない間に誘うときの動き（広く動き回るより静かで、目に留まりやすい）。
+
+    場所は自分からは変えない。始めた所が狭くてほとんど揺れられないときだけ、近くの広い所へずれる。
+    """
 
     def __init__(self, image_size: tuple[int, int], rng: random.Random | None = None):
         super().__init__(image_size, rng)
@@ -134,7 +137,6 @@ class Swayer(Roamer):
         self._spot_map: tuple[object, object] | None = None
         self._width = 0.0  # 今の場所での揺れの幅（狭い所では小さくする）
         self._phase = 0.0  # この場所で揺れている秒数
-        self._stay_s = 0.0
 
     def take_over(self, now: float, dot: Point) -> None:
         super().take_over(now, dot)
@@ -148,19 +150,18 @@ class Swayer(Roamer):
         assert self.dot is not None
         if self._spot_map is not self._map:  # 範囲や禁止エリアが変わった: 今の場所のまま、揺れてよい幅を測り直す
             self._spot_map, self._spot = self._map, None
-        if self._goal is not None:  # 次の場所へ移っている途中
+        if self._goal is not None:  # 広い所へずれている途中
             if dist(self.dot, self._goal) > SWAY_TRAVEL * self.width * dt:
                 self.dot = move_towards(self.dot, self._goal, SWAY_TRAVEL * self.width * dt)
                 return
             self.dot, self._goal, self._spot = self._goal, None, None
         if self._spot is None:
-            self._settle(self.dot, area, no_go)
-        elif self._phase >= self._stay_s:
-            self._goal = self._next_spot(area, no_go)
-            self._stay_s += self.rng.uniform(*SWAY_STAY_S)  # 行ける所がなければ、ここで揺れ続ける
-            return
+            self._spot, self._phase, self._width = self.dot, 0.0, self._room(self.dot, area, no_go)
+            if self._width < 0.5 * SWAY * self.width:
+                self._goal = self._wider(area, no_go)
+                if self._goal is not None:
+                    return
         self._phase += dt
-        assert self._spot is not None
         size = self._width * (0.75 + 0.25 * math.sin(2 * math.pi * 0.07 * self._phase))  # 大きく揺れたり小さく揺れたり
         dx, dy = (math.sin(2 * math.pi * hz * self._phase) for hz in SWAY_HZ)
         p = (self._spot[0] + size * dx, self._spot[1] + 0.6 * size * dy)
@@ -176,22 +177,16 @@ class Swayer(Roamer):
                 return r
         return 0.0
 
-    def _settle(self, p: Point, area: Sequence[Point], no_go: Sequence[Rect]) -> None:
-        """p で揺れ始める。狭くてほとんど揺れられなければ、すぐに広い所へ移る。"""
-        self._spot, self._phase, self._width = p, 0.0, self._room(p, area, no_go)
-        self._stay_s = self.rng.uniform(*SWAY_STAY_S)
-        if self._width < 0.5 * SWAY * self.width:
-            self._goal = self._next_spot(area, no_go)
-
-    def _next_spot(self, area: Sequence[Point], no_go: Sequence[Rect]) -> Point | None:
-        """まっすぐ行けて、いちばんゆったり揺れられる場所。今の場所からは、なるべく離れた所を選ぶ。"""
+    def _wider(self, area: Sequence[Point], no_go: Sequence[Rect]) -> Point | None:
+        """まっすぐ行けて、ゆったり揺れられる、いちばん近い所。なければ、今より少しでも広い所（それもなければ None）。"""
         assert self.dot is not None
-        best, best_score = None, 0.0
-        for _ in range(60):
-            q = self._random_point(area)
-            if not self._ok(q, area, no_go) or not self._clear(self.dot, q, area, no_go):
-                continue
-            score = self._room(q, area, no_go) * (1.0 if dist(self.dot, q) > 0.15 * self.width else 0.5)
-            if score > best_score:
-                best, best_score = q, score
+        x, y = self.dot
+        rings = [[(x + far * self.width * math.cos(k * math.pi / 4), y + far * self.width * math.sin(k * math.pi / 4)) for k in range(8)] for far in SWAY_SHIFTS]
+        best, best_room = None, self._width
+        for points in (*rings, [self._random_point(area) for _ in range(60)]):
+            for q in points:
+                if self._ok(q, area, no_go) and self._clear(self.dot, q, area, no_go) and (room := self._room(q, area, no_go)) > best_room:
+                    best, best_room = q, room
+            if best_room >= 0.7 * SWAY * self.width or (points is rings[-1] and best is not None):
+                break
         return best

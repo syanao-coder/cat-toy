@@ -15,6 +15,7 @@ from cattoy.behavior import Mode, Move, PlayBehavior
 from cattoy.config import PlayConfig, load_full_config
 from cattoy.geometry import dist, point_in_polygon, point_in_rect
 from cattoy.motion import CELL
+from cattoy.roam import Swayer
 from cattoy.still import StillObjects
 from cattoy.tracker import CatState, Detection
 from test_app import FakeDetector, StopSim, free_port, sim  # noqa: F401
@@ -59,27 +60,42 @@ def test_off_by_default():
     assert not any(c.laser_on or c.target for _, c in drive(make(idle_lure=False), 0.0, 20))
 
 
-@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("seed", range(8))
 def test_sways_in_one_place(seed):
-    """ゆらゆら: 消えずに 1 か所で揺れ続け、1〜2 分ごとに、点けたまま場所を変える。"""
+    """ゆらゆら: 消えずに、ずっと同じ 1 か所で揺れ続ける。"""
     log = [c for t, c in drive(make(seed, idle_lure_style="sway"), 0.0, 600) if t >= 0.75]
     dots = [c.target for c in log]
     assert all(c.laser_on for c in log)
     assert all(point_in_polygon(p, AREA) and not point_in_rect(p, (200, 150, 300, 250)) for p in dots)
     assert max(dist(a, b) for a, b in zip(dots, dots[1:])) / DT < 0.3 * W  # 飛ばず、速すぎない
     assert all(max(dist(dots[i], q) for q in dots[i : i + 100]) > 4 for i in range(0, len(dots) - 100, 20))  # 2 秒と止まらない
+    dots = dots[100:]  # 始めた所が狭いときは、初めの 2 秒までに近くの広い所へずれる
     size = [max(p[0] for p in w) - min(p[0] for p in w) for w in (dots[i : i + 500] for i in range(0, len(dots) - 500, 500))]
     assert 30 < np.median(size) < 80  # 10 秒の間に動く幅
-    spots = np.array([np.mean(dots[i : i + 500], axis=0) for i in range(0, len(dots) - 500, 500)])
-    moves = int((np.linalg.norm(np.diff(spots[::2], axis=0), axis=1) > 60).sum())
-    assert 3 <= moves <= 20  # 10 分の間に、場所は何度か変わる
+    assert np.ptp([p[0] for p in dots]) < 80 and np.ptp([p[1] for p in dots]) < 80  # 10 分たっても、場所は変わらない
+
+
+def test_sway_stays_where_the_play_ended():
+    """遊び終わったら、その場で揺れる。壁ぎわで狭ければ、近くへ少しだけずれる。消して点け直しても同じ所。"""
+    for at in ((400.0, 300.0), (62.0, 300.0), (578.0, 438.0)):
+        s = Swayer((W, H), random.Random(0))
+        s.take_over(0.0, at)
+        area, no_go = list(AREA), []
+        dots = [s.step(i * DT, area, no_go).target for i in range(1, 3000)]
+        assert max(dist(at, p) for p in dots) < 0.2 * W
+        spot = np.mean(dots[500:], axis=0)
+        s.stop()
+        again = [s.step(100 + i * DT, area, no_go).target for i in range(3000)]
+        assert dist(np.mean(again, axis=0), spot) < 10
 
 
 def test_sway_shrinks_in_a_narrow_area():
-    area = [(100.0, 200.0), (500.0, 200.0), (500.0, 216.0), (100.0, 216.0)]
+    area = [(100.0, 200.0), (500.0, 200.0), (500.0, 216.0), (100.0, 216.0)]  # どこも狭い: 場所を探し回らずに、小さく揺れる
     b = PlayBehavior(PlayConfig(idle_lure=True), area, (W, H), rng=random.Random(0))
     log = [c for t, c in drive(b, 0.0, 200) if t >= 0.75]
     assert all(c.laser_on and point_in_polygon(c.target, area) for c in log)
+    xs = [c.target[0] for c in log[250:]]
+    assert 2 < max(xs) - min(xs) < 40
 
 
 def test_style_can_change_while_lit():
