@@ -55,7 +55,7 @@ SEARCH_AFTER_S = 20.0  # ESP32 とこれだけつながらなければ、LAN の
 SEARCH_EVERY_S = 120.0  # 見つからないとき、次に探すまでの時間
 START_LATE_S = 600.0  # 「始める」タイマーの時刻にアプリが止まっていて、これより遅れたら、始めずに取り消す（忘れたころに光り出さないように）
 TIMER_MAX_MIN = 24 * 60
-PLAY_TIMES = ("active_hours", "interval", "interval_on_s", "interval_off_s", "session_max_s", "cooldown_s")
+PLAY_TIMES = ("active_hours", "hours_on", "interval", "interval_on_s", "interval_off_s", "session_max_s", "cooldown_s")
 DOT_TRAIL_S = 2.5  # 動かない物の見分けで、光が通った跡とみなす時間（映像の遅れと、平均に使う数枚の分を含む）
 
 
@@ -506,7 +506,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
 
         def resting(now: float) -> str | None:
             """ON でも、いま動かさない理由（時間帯の外・間欠の休み）。動かすときは None。"""
-            if not is_active(cfg.play.active_hours, dt.datetime.now()):
+            if not is_active(cfg.play.hours, dt.datetime.now()):
                 return "動作時間外"
             phase = interval.phase(now)
             return "間欠運転の休み" if phase and not phase[0] else None
@@ -514,8 +514,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
         def until_when(now: float) -> str:
             """動かさない間の表示に付ける、いつまで休むか。"""
             today = dt.datetime.now()
-            if not is_active(cfg.play.active_hours, today):
-                begin = next_change(cfg.play.active_hours, today)
+            if not is_active(cfg.play.hours, today):
+                begin = next_change(cfg.play.hours, today)
                 return f"（次は {clock_text(begin, today)} から）" if begin else ""
             phase = interval.phase(now)
             return f"（あと {_minutes(phase[1])} 分）" if phase else ""
@@ -526,8 +526,8 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             for kind, at in (("stop", store.stop_at), ("start", store.start_at)):
                 when = dt.datetime.fromtimestamp(at) if at is not None else None
                 out[kind] = {"at": clock_text(when, now), "left_s": max(0, round((when - now).total_seconds()))} if when else None
-                if kind == "start" and when and not is_active(cfg.play.active_hours, when):  # 始めても、時間帯の中に入るまでは光らない
-                    begin = next_change(cfg.play.active_hours, when)
+                if kind == "start" and when and not is_active(cfg.play.hours, when):  # 始めても、時間帯の中に入るまでは光らない
+                    begin = next_change(cfg.play.hours, when)
                     out[kind]["lit_from"] = clock_text(begin, now) if begin else None
             return out
 
@@ -551,7 +551,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 label = "位置合わせが必要です" if cal is None else "囲んだ範囲にレーザーが届きません"
             elif video_lost and vision != "off":
                 label = "映像が届くのを待っています"
-            elif dark and vision != "off":
+            elif dark and cfg.play.dark_safety and vision != "off":
                 label = "暗すぎて見えません"
             elif cfg.play.always_on and store.enabled and not rest:
                 label = "光りっぱなしで動いています"
@@ -567,6 +567,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "idle_lure": cfg.play.idle_lure,
                 "idle_lure_style": cfg.play.idle_lure_style,
                 "person_safety": cfg.play.person_safety,
+                "dark_safety": cfg.play.dark_safety,
                 "label": label,
                 "mode": mode.value,
                 "move": cmd.move.value if cmd and cmd.move else None,
@@ -576,8 +577,9 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "person": person,
                 "ignored": sorted(k for k, at in dict(shared.ignored_at).items() if now - at < 10.0),
                 "active_hours": cfg.play.active_hours,
+                "hours_on": cfg.play.hours_on,
                 "schedule": [{"days": w.days, "from": f"{w.start:%H:%M}", "to": f"{w.end:%H:%M}"} for w in parse(cfg.play.active_hours)],
-                "in_active_hours": is_active(cfg.play.active_hours, dt.datetime.now()),
+                "in_active_hours": is_active(cfg.play.hours, dt.datetime.now()),
                 "interval": {
                     "on": cfg.play.interval, "on_s": cfg.play.interval_on_s, "off_s": cfg.play.interval_off_s,
                     "moving": phase[0] if phase else None, "left_s": round(phase[1]) if phase else None,
@@ -823,6 +825,12 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             log.info("人がいる間は%sようにしました", "消す" if cfg.play.person_safety else "消さない")
             return {"ok": True, "person_safety": cfg.play.person_safety}
 
+        def set_dark_safety(body: bytes) -> dict:
+            """「猫に合わせる」で、部屋が暗すぎて見えない間は消すか。"""
+            save_ui_settings(cfg, "play", {"dark_safety": _json_body(body).get("on")})
+            log.info("部屋が暗すぎる間は%sようにしました", "消す" if cfg.play.dark_safety else "消さない")
+            return {"ok": True, "dark_safety": cfg.play.dark_safety}
+
         def save_no_go_zones(body: bytes) -> dict:
             zones = normalize_zones(_json_body(body).get("zones"))
             save_ui_settings(cfg, "play", {"no_go_zones": zones})
@@ -860,6 +868,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                 "/api/always-on": set_always_on,
                 "/api/idle-lure": set_idle_lure,
                 "/api/person-safety": set_person_safety,
+                "/api/dark-safety": set_dark_safety,
                 "/api/timer": set_timer,
                 "/api/play-area": save_play_area,
                 "/api/no-go-zones": save_no_go_zones,
@@ -1007,7 +1016,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                         log.info("ESP32 の映像が戻りました")
                     if maint.mode == "calibrating":
                         continue
-                    dark = too_dark(shared.esp32, cfg.camera.min_level)
+                    dark = cfg.play.dark_safety and too_dark(shared.esp32, cfg.camera.min_level)  # 暗くても止めないなら、見えるかもしれないので調べ続ける
                     look = mode != "off" and not dark
                     if mode == "standby":
                         moved = gate.moved(frame)
@@ -1104,7 +1113,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
             p = play
             store.tick(time.time())
             interval.update(
-                now, cfg.play.interval and store.enabled and is_active(cfg.play.active_hours, dt.datetime.now()),
+                now, cfg.play.interval and store.enabled and is_active(cfg.play.hours, dt.datetime.now()),
                 cfg.play.interval_on_s, cfg.play.interval_off_s,
             )
             with maint.lock:
@@ -1132,7 +1141,7 @@ def run(cfg: Config, web_port: int | None = None, stop: threading.Event | None =
                     with shared.lock:
                         person = shared.person.present(now)
                         stale = now - shared.frame_at > VIDEO_STALE_S
-                        dark = too_dark(shared.esp32, cfg.camera.min_level)
+                        dark = cfg.play.dark_safety and too_dark(shared.esp32, cfg.camera.min_level)
                     blocked = "映像が途切れたため消灯" if stale else "暗すぎて見えないため消灯" if dark else None
                     cmd = p.behavior.step(now, cat, person, rest is None, blocked, rest or "")
                     if cmd.mode is Mode.PLAY and cmd.target is not None:  # 点けられずに待っている間は数えない
