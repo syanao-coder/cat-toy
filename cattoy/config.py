@@ -107,11 +107,13 @@ class PlayConfig:
     reset_after_s: float = 300.0  # 猫がこの秒数いなければ遊んだ時間をリセット
     # 動作する時間帯。空文字なら常時。"月火水木金 18:00-22:00, 土日 10:00-22:00" のように、いくつでも曜日ごとに書ける
     active_hours: str = "07:00-23:00"
+    hours_on: bool = True  # 時間帯の外では止める。False なら、active_hours を残したまま、いつでも動かす（操作画面で切り替えられる）
     # 間欠運転: interval_on_s 動かして interval_off_s 休む、をくり返す（光りっぱなしでも効く）。使う間は session_max_s と cooldown_s を使わない
     interval: bool = False
     interval_on_s: float = 600.0
     interval_off_s: float = 1200.0
     person_safety: bool = True  # 人を検出している間はレーザー消灯（操作画面で切り替えられる）
+    dark_safety: bool = True  # 部屋が暗すぎて猫も人も見えない間はレーザー消灯（操作画面で切り替えられる）。False でも、見えないので光をよけられない
     idle_lure: bool = False  # 猫がいない間も、消さずに動き続けて誘う（カメラに写らない所にいる猫を呼ぶ）。操作画面で切り替えられる
     idle_lure_style: str = "sway"  # 誘うときの動き。"sway"（1 か所でゆらゆら。場所は変えない）| "roam"（広く動き回る）
     # 光りっぱなし: 猫や人の判定を使わず、点けたまま動かし続ける（遊ぶ範囲・禁止エリア・動作時間帯だけ守る）。操作画面で切り替えられる
@@ -139,6 +141,11 @@ class PlayConfig:
     # 禁止エリア: レーザーを当てない四角 [左, 上, 右, 下] の並び（窓・テレビ・ソファなど）。操作画面の映像の上で設定できる
     no_go_zones: list[list[float]] = field(default_factory=list)
     no_go_margin: float = 0.02  # 禁止エリアを、画像の幅に対してこの割合だけ広げて避ける（サーボの遅れ・位置合わせの誤差の分）
+
+    @property
+    def hours(self) -> str:
+        """いま効いている時間帯。時間帯で止めない設定なら ""（いつでも）。"""
+        return self.active_hours if self.hours_on else ""
 
 
 @dataclass
@@ -307,8 +314,8 @@ def normalize_area(raw: Any) -> list[list[float]]:
 UI_EDITABLE = {
     "servo": ("pan_min", "pan_max", "tilt_min", "tilt_max", "pan_home", "tilt_home"),
     "play": (
-        "always_on", "idle_lure", "idle_lure_style", "person_safety", "play_area", "no_go_zones",
-        "active_hours", "interval", "interval_on_s", "interval_off_s", "session_max_s", "cooldown_s",
+        "always_on", "idle_lure", "idle_lure_style", "person_safety", "dark_safety", "play_area", "no_go_zones",
+        "active_hours", "hours_on", "interval", "interval_on_s", "interval_off_s", "session_max_s", "cooldown_s",
     ),
 }
 
@@ -342,6 +349,8 @@ _UI_CHECK = {
     ("play", "idle_lure"): _yes_no,
     ("play", "idle_lure_style"): lure_style,
     ("play", "person_safety"): _yes_no,
+    ("play", "dark_safety"): _yes_no,
+    ("play", "hours_on"): _yes_no,
     ("play", "play_area"): normalize_area,
     ("play", "no_go_zones"): normalize_zones,
     ("play", "active_hours"): schedule.normalize,

@@ -201,6 +201,14 @@ def test_play_time_settings_from_web(tmp_path):
     for bad in ({"interval": 1}, {"idle_lure": "on"}, {"interval_on_s": 0}, {"interval_off_s": 50000}):
         with pytest.raises(ValueError):
             save_ui_settings(cfg, "play", bad)
+    save_ui_settings(cfg, "play", {"hours_on": False, "dark_safety": False})  # 時間帯は残したまま、いつでも動かす
+    again = load_full_config(path, environ=env).play
+    assert (again.active_hours, again.hours, again.dark_safety) == ("土日 10:00-20:00", "", False)
+    save_ui_settings(cfg, "play", {"hours_on": True})
+    assert load_full_config(path, environ=env).play.hours == "土日 10:00-20:00"
+    for bad in ({"hours_on": 0}, {"dark_safety": "off"}):
+        with pytest.raises(ValueError):
+            save_ui_settings(cfg, "play", bad)
     save_ui_settings(cfg, "play", {"active_hours": ""})
 
     # 1 つでも不正なら、ほかの項目も変えない

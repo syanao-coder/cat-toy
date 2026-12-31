@@ -143,6 +143,8 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
     <label id="lureRow"><input type="checkbox" id="idleLure"> 猫がいない間も、光って誘う</label>
     <label id="styleRow" class="field" style="margin-left:24px" hidden>動き <select id="lureStyle"><option value="sway">1 か所でゆらゆら</option><option value="roam">広く動き回る</option></select></label>
     <label id="personRow"><input type="checkbox" id="personOff"> 人が写っている間は消す</label>
+    <label id="darkRow"><input type="checkbox" id="darkOff"> 部屋が暗すぎて見えない間は消す</label>
+    <label id="hoursRow"><input type="checkbox" id="hoursOff"> 時間帯の外では止める<span id="hoursText"></span></label>
   </div>
 </section>
 
@@ -174,7 +176,7 @@ details summary { cursor: pointer; color: var(--sub); font-size: 14px; margin-to
 <section class="card">
   <details id="playBox">
     <summary style="margin-top:0">スケジュール・間欠運転・休憩</summary>
-    <label style="display:block;margin:12px 0 4px;font-size:15px"><input type="checkbox" id="allDay"> いつでも動かす（時間帯を決めない）</label>
+    <label style="display:block;margin:12px 0 4px;font-size:15px"><input type="checkbox" id="allDay"> いつでも動かす（時間帯の外でも止めない）</label>
     <div id="wins"></div>
     <button class="plain" id="winAdd" style="margin-top:8px">＋ 時間帯を追加</button>
     <label style="display:block;margin:18px 0 4px;font-size:15px"><input type="checkbox" id="intv"> 間欠運転（動かす・休むをくり返す）</label>
@@ -308,15 +310,20 @@ function render() {
   if (st.enabled && st.mode === 'play') sub.push('今回 ' + fmtMin(st.session_played_s) + (st.takes_breaks ? ' / ' + fmtMin(st.session_max_s) : ''));
   if (st.interval.moving) sub.push('間欠運転（あと ' + fmtMin(st.interval.left_s) + 'で休み）');
   const n = st.schedule.length;
-  if (n) sub.push(n > 1 ? 'スケジュール ' + n + ' 件' : '動作時間 ' + st.active_hours);
+  const hours = n > 1 ? 'スケジュール ' + n + ' 件' : st.active_hours;
+  if (n) sub.push(!st.hours_on ? '時間帯の外でも動きます' : n > 1 ? hours : '動作時間 ' + hours);
   if (st.enabled && st.person && st.person_safety && !st.always_on) sub.push('人が写っているので、消して待っています');
+  if (st.enabled && st.too_dark && !st.dark_safety && !st.always_on && st.vision !== 'off') sub.push('暗すぎて、猫も人も見えていません');
   $('sub').textContent = sub.join('　');
   $('modeCat').classList.toggle('on', !st.always_on); $('modeAlways').classList.toggle('on', !!st.always_on);
   $('modeHint').textContent = st.always_on
     ? '人や猫がいても消えません。遊ぶ範囲の中を、禁止エリアをよけて動き続けます。人の顔が入る所は、遊ぶ範囲から外してください。'
     : (st.idle_lure ? '猫がいない間も光って動き、猫が来たらそのまま遊びます。' : '猫が来たら遊びます。') +
-      (st.person_safety ? '人が写っている間は、消して待ちます。' : '人がいても消えません。人の顔が入る所は、遊ぶ範囲から外してください。');
-  $('personRow').hidden = $('lureRow').hidden = !!st.always_on;
+      (st.person_safety ? '人が写っている間は、消して待ちます。' : '人がいても消えません。人の顔が入る所は、遊ぶ範囲から外してください。') +
+      (st.dark_safety ? '' : '部屋が暗すぎるときも消えません。猫も人も見えないので、光が当たってもよけられません。');
+  $('personRow').hidden = $('lureRow').hidden = $('darkRow').hidden = !!st.always_on;
+  $('darkOff').checked = !!st.dark_safety;
+  $('hoursRow').hidden = !n; $('hoursOff').checked = !!st.hours_on; $('hoursText').textContent = n ? '（' + hours + '）' : '';
   $('personOff').checked = !!st.person_safety; $('idleLure').checked = !!st.idle_lure;
   $('styleRow').hidden = !!st.always_on || !st.idle_lure;
   if (document.activeElement !== $('lureStyle')) $('lureStyle').value = st.idle_lure_style;
@@ -456,6 +463,21 @@ $('personOff').onchange = async e => {
   const on = e.target.checked;
   if (!on && !confirm('人が写っていても消えなくなります。\\n光の届く所に顔を近づけないでください。切り替えますか？')) { e.target.checked = true; return; }
   try { await post('/api/person-safety', { on }); } catch (err) { alert('切り替えられません: ' + err.message); }
+  refresh();
+};
+
+$('darkOff').onchange = async e => {
+  const on = e.target.checked;
+  if (!on && !confirm('部屋が真っ暗でも光り続けます。猫も人も見えないので、体や顔に当たってもよけられません。\\n光の届く所に顔を近づけないでください。切り替えますか？')) { e.target.checked = true; return; }
+  try { await post('/api/dark-safety', { on }); } catch (err) { alert('切り替えられません: ' + err.message); }
+  refresh();
+};
+$('hoursOff').onchange = async e => {
+  const on = e.target.checked;
+  try {
+    await post('/api/play-settings', { hours_on: on });
+    if ($('playBox').open) { $('allDay').checked = !on || !wins.length; drawWins(); playHint(); }  // 下の欄と食い違わないように
+  } catch (err) { alert('切り替えられません: ' + err.message); }
   refresh();
 };
 
@@ -764,7 +786,7 @@ function mins(s) { return Math.round(s / 60 * 10) / 10; }
 function fillPlay() {
   if (!st) return;
   wins = st.schedule.map(w => ({ days: w.days.slice(), from: w.from, to: w.to }));
-  $('allDay').checked = !wins.length;
+  $('allDay').checked = !wins.length || !st.hours_on;
   $('intv').checked = st.interval.on;
   $('onMin').value = mins(st.interval.on_s); $('offMin').value = mins(st.interval.off_s);
   $('sessMin').value = mins(st.session_max_s); $('coolMin').value = mins(st.cooldown_s ?? 1800);
@@ -810,9 +832,10 @@ $('playSave').onclick = async () => {
   if ((!all && wins.some(w => !w.from || !w.to)) || Object.values(n).some(isNaN)) { $('playMsg').textContent = '空の欄があります'; return; }
   if (!all && !wins.length) { $('playMsg').textContent = '時間帯がありません。追加するか、「いつでも動かす」を選んでください'; return; }
   if (!all && wins.some(w => !w.days.length)) { $('playMsg').textContent = '曜日を選んでいない時間帯があります'; return; }
-  const hours = all ? '' : wins.map(w => (w.days.length === 7 ? '' : w.days.map(d => DAYS[d]).join('') + ' ') + w.from + '-' + w.to).join(', ');
+  // いつでも動かすときは、決めてある時間帯を消さずに残す（戻せるように）
+  const hours = all ? {} : { active_hours: wins.map(w => (w.days.length === 7 ? '' : w.days.map(d => DAYS[d]).join('') + ' ') + w.from + '-' + w.to).join(', ') };
   try {
-    await post('/api/play-settings', { active_hours: hours, interval: $('intv').checked, ...n });
+    await post('/api/play-settings', { ...hours, hours_on: !all, interval: $('intv').checked, ...n });
     await refresh(); fillPlay();
     $('playMsg').textContent = '保存しました。すぐに反映されます';
   } catch (e) { $('playMsg').textContent = '保存できません: ' + e.message; }

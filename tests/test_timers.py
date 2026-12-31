@@ -162,3 +162,66 @@ def test_from_web(sim, monkeypatch, always):  # noqa: F811
     assert st["timer"]["stop"] is None
     wait(lambda s: not s["laser"] and s["label"] == "停止中")
     th.join(timeout=12.0)
+
+
+@pytest.mark.parametrize("always", [False, True])
+def test_night_stops_can_be_released(sim, monkeypatch, always):  # noqa: F811
+    """時間帯の外と暗すぎる部屋では消える。操作画面で解除するとすぐ点き、戻すとまた消える。"""
+    cfg, rec = sim
+    day = dt.datetime.now()
+    cfg.play.active_hours = f"{day + dt.timedelta(hours=3):%H:%M}-{day + dt.timedelta(hours=4):%H:%M}"  # 今は時間帯の外
+    cfg.play.always_on, cfg.play.idle_lure = always, not always
+    monkeypatch.setattr(app, "too_dark", lambda *a: True)
+    monkeypatch.setattr(FakeDetector, "detect", lambda self, frame: [])
+    monkeypatch.setattr(app, "make_laser", lambda c, *a: hardware.MockLaser(c))
+    port = free_port()
+    rec["seconds"] = 11.0
+    th = threading.Thread(target=lambda: pytest.raises(StopSim, app.run, cfg, port), daemon=True)
+    th.start()
+
+    def call(path, body=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode() if body is not None else None)
+        return json.loads(urllib.request.urlopen(req, timeout=1).read())
+
+    def wait(cond, timeout=4.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                st = call("/api/status")
+                if cond(st):
+                    return st
+            except OSError:
+                pass
+            time.sleep(0.05)
+        raise AssertionError("時間切れ")
+
+    def stays_dark(seconds=1.2):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            assert not call("/api/status")["laser"]
+            time.sleep(0.03)
+
+    st = wait(lambda s: s["label"].startswith("動作時間外"))
+    assert st["hours_on"] and st["dark_safety"] and not st["in_active_hours"]
+    stays_dark()
+    r = call("/api/play-settings", {"hours_on": False})
+    assert r["hours_on"] is False and r["active_hours"] == cfg.play.active_hours != ""  # 決めた時間帯は残る
+    if not always:  # 光りっぱなしは、もともと暗さでは消えない
+        wait(lambda s: s["label"] == "暗すぎて見えません")
+        stays_dark()
+        assert call("/api/dark-safety", {"on": False}) == {"ok": True, "dark_safety": False}
+    st = wait(lambda s: s["laser"])
+    assert st["too_dark"] and st["in_active_hours"] and st["schedule"]
+    assert st["label"] == ("光りっぱなしで動いています" if always else "光って猫を誘っています")
+    if not always:
+        call("/api/dark-safety", {"on": True})
+        wait(lambda s: not s["laser"] and s["label"] == "暗すぎて見えません")
+        call("/api/dark-safety", {"on": False})
+        wait(lambda s: s["laser"])
+    for path, bad in (("/api/dark-safety", {}), ("/api/dark-safety", {"on": 1}), ("/api/play-settings", {"hours_on": "no"})):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            call(path, bad)
+        assert e.value.code == 400
+    call("/api/play-settings", {"hours_on": True})
+    wait(lambda s: not s["laser"] and s["label"].startswith("動作時間外"))
+    th.join(timeout=12.0)
